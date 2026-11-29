@@ -1,14 +1,28 @@
 // src/app/masuk/page.tsx
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/supabase";
 
+const RESET_COOLDOWN_SECONDS = 60;
+const RESET_COOLDOWN_STORAGE_KEY = "stl_reset_pwd_cooldown_until";
+
+function mapResetError(message: string): string {
+  const lower = message.toLowerCase();
+  if (lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "Batas pengiriman email tercapai. Silakan tunggu beberapa saat lagi.";
+  }
+  if (lower.includes("invalid email")) {
+    return "Format alamat email tidak valid.";
+  }
+  return message;
+}
+
 export default function MasukPage() {
   const router = useRouter();
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -17,15 +31,61 @@ export default function MasukPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
+  // Lock sinkron untuk mencegah double-submit login & reset sandi
+  const loginSubmittingRef = useRef(false);
+  const resetSubmittingRef = useRef(false);
+
   // State Modal Lupa Kata Sandi
   const [forgotModalOpen, setForgotModalOpen] = useState(false);
   const [resetEmail, setResetEmail] = useState("");
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState("");
   const [resetSent, setResetSent] = useState(false);
+  const [resetCooldown, setResetCooldown] = useState(0);
+
+  // Pulihkan sisa waktu cooldown dari localStorage (sinkron dengan /atur-ulang-sandi)
+  useEffect(() => {
+    try {
+      const savedUntil = Number(
+        window.localStorage.getItem(RESET_COOLDOWN_STORAGE_KEY) || "0",
+      );
+      const remaining = Math.ceil((savedUntil - Date.now()) / 1000);
+      if (remaining > 0) {
+        setResetCooldown(remaining);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (resetCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResetCooldown((prev) => {
+        if (prev <= 1) {
+          try {
+            window.localStorage.removeItem(RESET_COOLDOWN_STORAGE_KEY);
+          } catch {}
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resetCooldown]);
+
+  const startResetCooldown = (seconds = RESET_COOLDOWN_SECONDS) => {
+    setResetCooldown(seconds);
+    try {
+      window.localStorage.setItem(
+        RESET_COOLDOWN_STORAGE_KEY,
+        String(Date.now() + seconds * 1000),
+      );
+    } catch {}
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loginSubmittingRef.current || loading) return;
+
     setError("");
 
     const trimmedEmail = email.trim();
@@ -34,34 +94,45 @@ export default function MasukPage() {
       return;
     }
 
+    loginSubmittingRef.current = true;
     setLoading(true);
 
-    const { data, error: signInError } = await supabase.auth.signInWithPassword(
-      {
-        email: trimmedEmail,
-        password,
-      },
-    );
+    try {
+      const { data, error: signInError } =
+        await supabase.auth.signInWithPassword({
+          email: trimmedEmail,
+          password,
+        });
 
-    if (signInError || !data.user) {
-      setError(
-        "Email atau kata sandi salah. Silakan periksa kembali dan coba lagi.",
-      );
+      if (signInError || !data.user) {
+        const msg = signInError?.message.toLowerCase() || "";
+        if (msg.includes("email not confirmed")) {
+          setError(
+            "Email Anda belum diverifikasi. Silakan klik tautan aktivasi di kotak masuk email Anda.",
+          );
+        } else {
+          setError(
+            "Email atau kata sandi salah. Silakan periksa kembali dan coba lagi.",
+          );
+        }
+        return;
+      }
+
+      const { count } = await supabase
+        .from("devices")
+        .select("*", { count: "exact", head: true })
+        .eq("user_id", data.user.id);
+
+      router.refresh();
+
+      if ((count || 0) === 0) {
+        router.push("/perangkat");
+      } else {
+        router.push("/dashboard");
+      }
+    } finally {
+      loginSubmittingRef.current = false;
       setLoading(false);
-      return;
-    }
-
-    const { count } = await supabase
-      .from("devices")
-      .select("*", { count: "exact", head: true })
-      .eq("user_id", data.user.id);
-
-    router.refresh();
-
-    if ((count || 0) === 0) {
-      router.push("/perangkat");
-    } else {
-      router.push("/dashboard");
     }
   };
 
@@ -74,6 +145,8 @@ export default function MasukPage() {
 
   const handleSendResetLink = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (resetSubmittingRef.current || resetLoading || resetCooldown > 0) return;
+
     setResetError("");
 
     const trimmed = resetEmail.trim();
@@ -83,24 +156,33 @@ export default function MasukPage() {
       return;
     }
 
+    resetSubmittingRef.current = true;
     setResetLoading(true);
-    const redirectUrl = `${window.location.origin}/atur-ulang-sandi`;
 
-    const { error: resetErr } = await supabase.auth.resetPasswordForEmail(
-      trimmed,
-      {
-        redirectTo: redirectUrl,
-      },
-    );
+    try {
+      const redirectUrl = `${window.location.origin}/atur-ulang-sandi`;
 
-    setResetLoading(false);
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(
+        trimmed,
+        {
+          redirectTo: redirectUrl,
+        },
+      );
 
-    if (resetErr) {
-      setResetError(resetErr.message);
-      return;
+      if (resetErr) {
+        setResetError(mapResetError(resetErr.message));
+        if (resetErr.message.toLowerCase().includes("rate limit")) {
+          startResetCooldown(RESET_COOLDOWN_SECONDS);
+        }
+        return;
+      }
+
+      setResetSent(true);
+      startResetCooldown(RESET_COOLDOWN_SECONDS);
+    } finally {
+      resetSubmittingRef.current = false;
+      setResetLoading(false);
     }
-
-    setResetSent(true);
   };
 
   return (
@@ -194,13 +276,14 @@ export default function MasukPage() {
                   inputMode="email"
                   autoComplete="email"
                   required
+                  disabled={loading}
                   value={email}
                   onChange={(e) => {
                     setEmail(e.target.value);
                     if (error) setError("");
                   }}
                   placeholder="nama@email.com"
-                  className={`w-full h-12 pl-11 pr-4 rounded-xl text-base transition-all placeholder:text-outline focus:outline-none ${
+                  className={`w-full h-12 pl-11 pr-4 rounded-xl text-base transition-all placeholder:text-outline focus:outline-none disabled:opacity-60 ${
                     error
                       ? "bg-error-container/20 text-error border border-error/50 focus:border-error focus:ring-2 focus:ring-error/20"
                       : "bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20"
@@ -236,13 +319,14 @@ export default function MasukPage() {
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   required
+                  disabled={loading}
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value);
                     if (error) setError("");
                   }}
                   placeholder="Minimal 8 karakter"
-                  className={`w-full h-12 pl-11 pr-12 rounded-xl text-base transition-all placeholder:text-outline focus:outline-none ${
+                  className={`w-full h-12 pl-11 pr-12 rounded-xl text-base transition-all placeholder:text-outline focus:outline-none disabled:opacity-60 ${
                     error
                       ? "bg-error-container/20 text-error border border-error/50 focus:border-error focus:ring-2 focus:ring-error/20"
                       : "bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20"
@@ -250,11 +334,12 @@ export default function MasukPage() {
                 />
                 <button
                   type="button"
+                  disabled={loading}
                   onClick={() => setShowPassword((prev) => !prev)}
                   aria-label={
                     showPassword ? "Sembunyikan sandi" : "Tampilkan sandi"
                   }
-                  className="absolute right-2 text-outline hover:text-on-surface transition-colors w-9 h-9 flex items-center justify-center cursor-pointer"
+                  className="absolute right-2 text-outline hover:text-on-surface transition-colors w-9 h-9 flex items-center justify-center cursor-pointer disabled:opacity-50"
                 >
                   <span className="material-symbols-outlined text-[20px]">
                     {showPassword ? "visibility_off" : "visibility"}
@@ -269,6 +354,7 @@ export default function MasukPage() {
                 <input
                   type="checkbox"
                   name="remember"
+                  disabled={loading}
                   checked={rememberMe}
                   onChange={(e) => setRememberMe(e.target.checked)}
                   className="w-4 h-4 rounded text-primary focus:ring-primary border-surface-dim accent-primary cursor-pointer"
@@ -361,7 +447,7 @@ export default function MasukPage() {
             </div>
 
             {resetSent ? (
-              <div className="flex flex-col gap-4 pt-1">
+              <div className="flex flex-col gap-3.5 pt-1">
                 <div className="p-4 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] flex items-start gap-3">
                   <span className="material-symbols-outlined text-primary-container text-[22px] shrink-0 mt-0.5">
                     mark_email_read
@@ -372,13 +458,41 @@ export default function MasukPage() {
                     periksa kotak masuk atau folder spam email Anda.
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setForgotModalOpen(false)}
-                  className="w-full h-11 rounded-xl bg-primary text-on-primary font-semibold text-sm hover:bg-primary-container transition-colors cursor-pointer"
-                >
-                  Selesai
-                </button>
+
+                {resetError && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl bg-error-container/60 border border-error/20 flex items-start gap-2 text-xs text-error font-semibold"
+                  >
+                    <span className="material-symbols-outlined text-[18px] shrink-0">
+                      error
+                    </span>
+                    <span>{resetError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSendResetLink}
+                    disabled={resetLoading || resetCooldown > 0}
+                    className="w-full h-11 rounded-xl border border-outline-variant text-on-surface font-semibold text-sm hover:bg-surface-container transition-colors disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {resetLoading
+                      ? "Mengirim Ulang..."
+                      : resetCooldown > 0
+                        ? `Kirim Ulang Tautan (${resetCooldown}d)`
+                        : "Kirim Ulang Tautan"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setForgotModalOpen(false)}
+                    className="w-full h-11 rounded-xl bg-primary text-on-primary font-semibold text-sm hover:bg-primary-container transition-colors cursor-pointer"
+                  >
+                    Selesai
+                  </button>
+                </div>
               </div>
             ) : (
               <form
@@ -414,13 +528,14 @@ export default function MasukPage() {
                       type="email"
                       inputMode="email"
                       required
+                      disabled={resetLoading}
                       value={resetEmail}
                       onChange={(e) => {
                         setResetEmail(e.target.value);
                         if (resetError) setResetError("");
                       }}
                       placeholder="nama@email.com"
-                      className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline"
+                      className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
                     />
                   </div>
                 </div>
@@ -435,10 +550,14 @@ export default function MasukPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={resetLoading}
-                    className="w-full sm:w-auto sm:flex-1 h-11 rounded-xl bg-primary hover:bg-primary-container text-on-primary font-semibold text-sm transition-colors disabled:opacity-60 cursor-pointer"
+                    disabled={resetLoading || resetCooldown > 0}
+                    className="w-full sm:w-auto sm:flex-1 h-11 rounded-xl bg-primary hover:bg-primary-container text-on-primary font-semibold text-sm transition-colors disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
                   >
-                    {resetLoading ? "Mengirim..." : "Kirim Tautan"}
+                    {resetLoading
+                      ? "Mengirim..."
+                      : resetCooldown > 0
+                        ? `Tunggu ${resetCooldown}d...`
+                        : "Kirim Tautan"}
                   </button>
                 </div>
               </form>

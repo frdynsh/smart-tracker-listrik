@@ -1,14 +1,38 @@
 // src/app/atur-ulang-sandi/page.tsx
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/supabase";
 
+const RESET_COOLDOWN_SECONDS = 60;
+const RESET_COOLDOWN_STORAGE_KEY = "stl_reset_pwd_cooldown_until";
+
+function mapResetError(message: string): string {
+  const lower = message.toLowerCase();
+  if (
+    lower.includes("same password") ||
+    lower.includes("different from the old")
+  ) {
+    return "Kata sandi baru tidak boleh sama dengan kata sandi sebelumnya.";
+  }
+  if (
+    lower.includes("session") ||
+    lower.includes("expired") ||
+    lower.includes("invalid")
+  ) {
+    return "Tautan pemulihan sudah kedaluwarsa atau tidak valid. Silakan minta tautan baru.";
+  }
+  if (lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "Terlalu banyak permintaan pengiriman email. Silakan tunggu beberapa saat lagi.";
+  }
+  return message;
+}
+
 export default function AturUlangSandiPage() {
   const router = useRouter();
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -17,6 +41,53 @@ export default function AturUlangSandiPage() {
   const [success, setSuccess] = useState(false);
   const [loading, setLoading] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
+
+  // State untuk meminta ulang tautan reset jika sesi kedaluwarsa (Cooldown 60 detik)
+  const [resendEmail, setResendEmail] = useState("");
+  const [cooldown, setCooldown] = useState(0);
+  const [resending, setResending] = useState(false);
+  const [resendMessage, setResendMessage] = useState("");
+
+  const submittingRef = useRef(false);
+
+  // Pulihkan sisa waktu cooldown dari localStorage
+  useEffect(() => {
+    try {
+      const savedUntil = Number(
+        window.localStorage.getItem(RESET_COOLDOWN_STORAGE_KEY) || "0",
+      );
+      const remaining = Math.ceil((savedUntil - Date.now()) / 1000);
+      if (remaining > 0) {
+        setCooldown(remaining);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setInterval(() => {
+      setCooldown((prev) => {
+        if (prev <= 1) {
+          try {
+            window.localStorage.removeItem(RESET_COOLDOWN_STORAGE_KEY);
+          } catch {}
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [cooldown]);
+
+  const startCooldown = (seconds = RESET_COOLDOWN_SECONDS) => {
+    setCooldown(seconds);
+    try {
+      window.localStorage.setItem(
+        RESET_COOLDOWN_STORAGE_KEY,
+        String(Date.now() + seconds * 1000),
+      );
+    } catch {}
+  };
 
   useEffect(() => {
     const checkSession = async () => {
@@ -42,7 +113,16 @@ export default function AturUlangSandiPage() {
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || loading) return;
+
     setError("");
+
+    if (!sessionReady) {
+      setError(
+        "Sesi pemulihan tidak ditemukan atau sudah kedaluwarsa. Silakan minta tautan baru di bawah.",
+      );
+      return;
+    }
 
     if (password.length < 8) {
       setError("Kata sandi baru minimal 8 karakter.");
@@ -54,22 +134,67 @@ export default function AturUlangSandiPage() {
       return;
     }
 
+    submittingRef.current = true;
     setLoading(true);
-    const { error: updateError } = await supabase.auth.updateUser({
-      password,
-    });
 
-    setLoading(false);
+    try {
+      const { error: updateError } = await supabase.auth.updateUser({
+        password,
+      });
 
-    if (updateError) {
-      setError(updateError.message);
+      if (updateError) {
+        setError(mapResetError(updateError.message));
+        return;
+      }
+
+      setSuccess(true);
+      setTimeout(() => {
+        router.refresh();
+        router.push("/dashboard");
+      }, 2000);
+    } finally {
+      submittingRef.current = false;
+      setLoading(false);
+    }
+  };
+
+  const handleRequestNewResetLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (cooldown > 0 || resending) return;
+
+    const trimmedEmail = resendEmail.trim();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!trimmedEmail || !emailRegex.test(trimmedEmail)) {
+      setError("Masukkan alamat email yang valid untuk mengirim ulang tautan.");
       return;
     }
 
-    setSuccess(true);
-    setTimeout(() => {
-      router.push("/dashboard");
-    }, 2000);
+    setResending(true);
+    setError("");
+    setResendMessage("");
+
+    try {
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(
+        trimmedEmail,
+        {
+          redirectTo: `${window.location.origin}/atur-ulang-sandi`,
+        },
+      );
+
+      if (resetError) {
+        setError(mapResetError(resetError.message));
+        if (resetError.message.toLowerCase().includes("rate limit")) {
+          startCooldown(RESET_COOLDOWN_SECONDS);
+        }
+      } else {
+        setResendMessage(
+          "Tautan pemulihan kata sandi baru telah dikirim. Silakan cek kotak masuk email Anda.",
+        );
+        startCooldown(RESET_COOLDOWN_SECONDS);
+      }
+    } finally {
+      setResending(false);
+    }
   };
 
   return (
@@ -127,18 +252,7 @@ export default function AturUlangSandiPage() {
               </div>
             </div>
           ) : (
-            <form
-              onSubmit={handleUpdatePassword}
-              className="flex flex-col gap-4 sm:gap-5"
-              noValidate
-            >
-              {!sessionReady && (
-                <div className="p-3.5 rounded-xl bg-secondary-fixed/50 border border-secondary-container/40 text-xs sm:text-sm text-on-secondary-fixed font-medium">
-                  Pastikan Anda membuka halaman ini langsung dari tautan di
-                  email pemulihan kata sandi.
-                </div>
-              )}
-
+            <div className="flex flex-col gap-4 sm:gap-5">
               {error && (
                 <div
                   role="alert"
@@ -153,89 +267,164 @@ export default function AturUlangSandiPage() {
                 </div>
               )}
 
-              {/* Kata Sandi Baru */}
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="new-password"
-                  className="text-sm font-semibold text-on-surface"
+              {resendMessage && (
+                <div className="p-3.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-xs sm:text-sm font-semibold text-[#1E3A8A]">
+                  {resendMessage}
+                </div>
+              )}
+
+              {!sessionReady ? (
+                /* FORM KIRIM ULANG TAUTAN PEMULIHAN (DENGAN COOLDOWN 60 DETIK) */
+                <form
+                  onSubmit={handleRequestNewResetLink}
+                  className="flex flex-col gap-4"
+                  noValidate
                 >
-                  Kata Sandi Baru <span className="text-error">*</span>
-                </label>
-                <div className="relative flex items-center">
-                  <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
-                    lock
-                  </span>
-                  <input
-                    id="new-password"
-                    type={showPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    required
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      if (error) setError("");
-                    }}
-                    placeholder="Minimal 8 karakter"
-                    className="w-full h-12 pl-11 pr-12 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline"
-                  />
+                  <div className="p-3.5 rounded-xl bg-secondary-fixed/50 border border-secondary-container/40 text-xs sm:text-sm text-on-secondary-fixed font-medium leading-relaxed">
+                    Tautan pemulihan tidak ditemukan atau sudah kedaluwarsa.
+                    Masukkan email akun Anda untuk mengirim ulang tautan baru.
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor="resend-reset-email"
+                      className="text-sm font-semibold text-on-surface"
+                    >
+                      Alamat Email Terdaftar{" "}
+                      <span className="text-error">*</span>
+                    </label>
+                    <div className="relative flex items-center">
+                      <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
+                        mail
+                      </span>
+                      <input
+                        id="resend-reset-email"
+                        type="email"
+                        inputMode="email"
+                        autoComplete="email"
+                        required
+                        disabled={resending}
+                        value={resendEmail}
+                        onChange={(e) => {
+                          setResendEmail(e.target.value);
+                          if (error) setError("");
+                        }}
+                        placeholder="nama@email.com"
+                        className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
+                      />
+                    </div>
+                  </div>
+
                   <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={
-                      showPassword ? "Sembunyikan sandi" : "Tampilkan sandi"
-                    }
-                    className="absolute right-2 text-outline hover:text-on-surface transition-colors w-9 h-9 flex items-center justify-center cursor-pointer"
+                    type="submit"
+                    disabled={resending || cooldown > 0}
+                    className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
                   >
-                    <span className="material-symbols-outlined text-[20px]">
-                      {showPassword ? "visibility_off" : "visibility"}
+                    <span>
+                      {resending
+                        ? "Mengirim Tautan..."
+                        : cooldown > 0
+                          ? `Kirim Ulang Tautan (${cooldown}d)`
+                          : "Kirim Ulang Tautan Pemulihan"}
                     </span>
                   </button>
-                </div>
-              </div>
-
-              {/* Konfirmasi Kata Sandi */}
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="confirm-new-password"
-                  className="text-sm font-semibold text-on-surface"
+                </form>
+              ) : (
+                /* FORM SIMPAN KATA SANDI BARU */
+                <form
+                  onSubmit={handleUpdatePassword}
+                  className="flex flex-col gap-4 sm:gap-5"
+                  noValidate
                 >
-                  Ulangi Kata Sandi Baru <span className="text-error">*</span>
-                </label>
-                <div className="relative flex items-center">
-                  <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
-                    lock_check
-                  </span>
-                  <input
-                    id="confirm-new-password"
-                    type={showPassword ? "text" : "password"}
-                    autoComplete="new-password"
-                    required
-                    value={confirmPassword}
-                    onChange={(e) => {
-                      setConfirmPassword(e.target.value);
-                      if (error) setError("");
-                    }}
-                    placeholder="Ketik ulang kata sandi baru"
-                    className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline"
-                  />
-                </div>
-              </div>
+                  {/* Kata Sandi Baru */}
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor="new-password"
+                      className="text-sm font-semibold text-on-surface"
+                    >
+                      Kata Sandi Baru <span className="text-error">*</span>
+                    </label>
+                    <div className="relative flex items-center">
+                      <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
+                        lock
+                      </span>
+                      <input
+                        id="new-password"
+                        type={showPassword ? "text" : "password"}
+                        autoComplete="new-password"
+                        required
+                        disabled={loading}
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (error) setError("");
+                        }}
+                        placeholder="Minimal 8 karakter"
+                        className="w-full h-12 pl-11 pr-12 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
+                      />
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={
+                          showPassword ? "Sembunyikan sandi" : "Tampilkan sandi"
+                        }
+                        className="absolute right-2 text-outline hover:text-on-surface transition-colors w-9 h-9 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                      >
+                        <span className="material-symbols-outlined text-[20px]">
+                          {showPassword ? "visibility_off" : "visibility"}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
 
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 mt-1 active:scale-[0.99] disabled:opacity-60 cursor-pointer"
-              >
-                <span>
-                  {loading ? "Menyimpan..." : "Simpan Kata Sandi Baru"}
-                </span>
-                {!loading && (
-                  <span className="material-symbols-outlined text-[20px]">
-                    check
-                  </span>
-                )}
-              </button>
-            </form>
+                  {/* Konfirmasi Kata Sandi */}
+                  <div className="flex flex-col gap-1.5">
+                    <label
+                      htmlFor="confirm-new-password"
+                      className="text-sm font-semibold text-on-surface"
+                    >
+                      Ulangi Kata Sandi Baru{" "}
+                      <span className="text-error">*</span>
+                    </label>
+                    <div className="relative flex items-center">
+                      <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
+                        lock_check
+                      </span>
+                      <input
+                        id="confirm-new-password"
+                        type={showPassword ? "text" : "password"}
+                        autoComplete="new-password"
+                        required
+                        disabled={loading}
+                        value={confirmPassword}
+                        onChange={(e) => {
+                          setConfirmPassword(e.target.value);
+                          if (error) setError("");
+                        }}
+                        placeholder="Ketik ulang kata sandi baru"
+                        className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 mt-1 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <span>
+                      {loading ? "Menyimpan..." : "Simpan Kata Sandi Baru"}
+                    </span>
+                    {!loading && (
+                      <span className="material-symbols-outlined text-[20px]">
+                        check
+                      </span>
+                    )}
+                  </button>
+                </form>
+              )}
+            </div>
           )}
         </div>
       </main>
