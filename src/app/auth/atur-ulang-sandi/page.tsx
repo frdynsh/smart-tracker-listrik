@@ -40,6 +40,9 @@ export default function AturUlangSandiPage() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  // Status pengecekan sesi awal agar UI tidak berkedip saat membuka tautan dari email
+  const [checkingSession, setCheckingSession] = useState(true);
   const [sessionReady, setSessionReady] = useState(false);
 
   // State untuk meminta ulang tautan reset jika sesi kedaluwarsa (Cooldown 60 detik)
@@ -90,25 +93,40 @@ export default function AturUlangSandiPage() {
   };
 
   useEffect(() => {
-    const checkSession = async () => {
+    let mounted = true;
+
+    const initRecoverySession = async () => {
       const {
         data: { session },
       } = await supabase.auth.getSession();
+
+      if (!mounted) return;
       if (session) {
         setSessionReady(true);
       }
+      setCheckingSession(false);
     };
-    checkSession();
+
+    initRecoverySession();
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "PASSWORD_RECOVERY" || event === "SIGNED_IN") {
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!mounted) return;
+      if (
+        event === "PASSWORD_RECOVERY" ||
+        event === "SIGNED_IN" ||
+        Boolean(session)
+      ) {
         setSessionReady(true);
+        setCheckingSession(false);
       }
     });
 
-    return () => subscription.unsubscribe();
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
   }, [supabase]);
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
@@ -119,7 +137,7 @@ export default function AturUlangSandiPage() {
 
     if (!sessionReady) {
       setError(
-        "Sesi pemulihan tidak ditemukan atau sudah kedaluwarsa. Silakan minta tautan baru di bawah.",
+        "Sesi pemulihan tidak ditemukan atau sudah kedaluwarsa. Silakan minta tautan baru.",
       );
       return;
     }
@@ -232,199 +250,224 @@ export default function AturUlangSandiPage() {
       {/* MAIN CARD */}
       <main className="w-full pt-16 sm:pt-20 flex-1 flex flex-col items-center justify-center px-3.5 sm:px-6 md:px-8 py-6 sm:py-10 bg-surface">
         <div className="w-full max-w-[440px] bg-surface-container-lowest rounded-2xl p-5 sm:p-8 shadow-sm border border-surface-dim flex flex-col">
-          <div className="mb-6 text-center">
-            <h1 className="font-bold text-2xl sm:text-[28px] leading-tight sm:leading-[36px] text-on-surface tracking-tight">
-              Buat Kata Sandi Baru
-            </h1>
-            <p className="text-sm sm:text-base text-on-surface-variant mt-1.5">
-              Masukkan kata sandi baru untuk mengamankan akun pemantauan Anda.
-            </p>
-          </div>
-
-          {success ? (
-            <div className="p-4 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] flex items-start gap-3">
-              <span className="material-symbols-outlined text-primary-container text-[22px] shrink-0 mt-0.5">
-                check_circle
-              </span>
-              <div className="text-xs sm:text-sm text-on-surface leading-relaxed">
-                <strong>Kata sandi berhasil diperbarui!</strong> Mengalihkan ke
-                dashboard...
+          {checkingSession ? (
+            /* TAMPILAN MEMVERIFIKASI TAUTAN PEMULIHAN (MENCEGAH FLICKER) */
+            <div className="py-8 text-center flex flex-col items-center gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-primary-fixed text-primary flex items-center justify-center animate-pulse">
+                <span className="material-symbols-outlined text-[24px]">
+                  lock_reset
+                </span>
               </div>
+              <p className="text-sm font-semibold text-on-surface">
+                Memverifikasi tautan pemulihan...
+              </p>
+              <p className="text-xs text-on-surface-variant">
+                Mohon tunggu sebentar.
+              </p>
             </div>
           ) : (
-            <div className="flex flex-col gap-4 sm:gap-5">
-              {error && (
-                <div
-                  role="alert"
-                  className="p-3.5 rounded-xl bg-error-container/60 border border-error/20 flex items-start gap-2.5"
-                >
-                  <span className="material-symbols-outlined text-error text-[20px] shrink-0 mt-0.5">
-                    error
+            <>
+              <div className="mb-6 text-center">
+                <h1 className="font-bold text-2xl sm:text-[28px] leading-tight sm:leading-[36px] text-on-surface tracking-tight">
+                  {sessionReady
+                    ? "Buat Kata Sandi Baru"
+                    : "Kirim Ulang Tautan Sandi"}
+                </h1>
+                <p className="text-sm sm:text-base text-on-surface-variant mt-1.5">
+                  {sessionReady
+                    ? "Masukkan kata sandi baru untuk mengamankan akun pemantauan Anda."
+                    : "Tautan pemulihan kedaluwarsa atau belum dibuka dari email."}
+                </p>
+              </div>
+
+              {success ? (
+                <div className="p-4 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] flex items-start gap-3">
+                  <span className="material-symbols-outlined text-primary-container text-[22px] shrink-0 mt-0.5">
+                    check_circle
                   </span>
-                  <span className="text-xs sm:text-sm text-error font-semibold leading-snug">
-                    {error}
-                  </span>
-                </div>
-              )}
-
-              {resendMessage && (
-                <div className="p-3.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-xs sm:text-sm font-semibold text-[#1E3A8A]">
-                  {resendMessage}
-                </div>
-              )}
-
-              {!sessionReady ? (
-                /* FORM KIRIM ULANG TAUTAN PEMULIHAN (DENGAN COOLDOWN 60 DETIK) */
-                <form
-                  onSubmit={handleRequestNewResetLink}
-                  className="flex flex-col gap-4"
-                  noValidate
-                >
-                  <div className="p-3.5 rounded-xl bg-secondary-fixed/50 border border-secondary-container/40 text-xs sm:text-sm text-on-secondary-fixed font-medium leading-relaxed">
-                    Tautan pemulihan tidak ditemukan atau sudah kedaluwarsa.
-                    Masukkan email akun Anda untuk mengirim ulang tautan baru.
+                  <div className="text-xs sm:text-sm text-on-surface leading-relaxed">
+                    <strong>Kata sandi berhasil diperbarui!</strong> Mengalihkan
+                    ke dashboard...
                   </div>
-
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="resend-reset-email"
-                      className="text-sm font-semibold text-on-surface"
-                    >
-                      Alamat Email Terdaftar{" "}
-                      <span className="text-error">*</span>
-                    </label>
-                    <div className="relative flex items-center">
-                      <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
-                        mail
-                      </span>
-                      <input
-                        id="resend-reset-email"
-                        type="email"
-                        inputMode="email"
-                        autoComplete="email"
-                        required
-                        disabled={resending}
-                        value={resendEmail}
-                        onChange={(e) => {
-                          setResendEmail(e.target.value);
-                          if (error) setError("");
-                        }}
-                        placeholder="nama@email.com"
-                        className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
-                      />
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={resending || cooldown > 0}
-                    className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    <span>
-                      {resending
-                        ? "Mengirim Tautan..."
-                        : cooldown > 0
-                          ? `Kirim Ulang Tautan (${cooldown}d)`
-                          : "Kirim Ulang Tautan Pemulihan"}
-                    </span>
-                  </button>
-                </form>
+                </div>
               ) : (
-                /* FORM SIMPAN KATA SANDI BARU */
-                <form
-                  onSubmit={handleUpdatePassword}
-                  className="flex flex-col gap-4 sm:gap-5"
-                  noValidate
-                >
-                  {/* Kata Sandi Baru */}
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="new-password"
-                      className="text-sm font-semibold text-on-surface"
+                <div className="flex flex-col gap-4 sm:gap-5">
+                  {error && (
+                    <div
+                      role="alert"
+                      className="p-3.5 rounded-xl bg-error-container/60 border border-error/20 flex items-start gap-2.5"
                     >
-                      Kata Sandi Baru <span className="text-error">*</span>
-                    </label>
-                    <div className="relative flex items-center">
-                      <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
-                        lock
+                      <span className="material-symbols-outlined text-error text-[20px] shrink-0 mt-0.5">
+                        error
                       </span>
-                      <input
-                        id="new-password"
-                        type={showPassword ? "text" : "password"}
-                        autoComplete="new-password"
-                        required
-                        disabled={loading}
-                        value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value);
-                          if (error) setError("");
-                        }}
-                        placeholder="Minimal 8 karakter"
-                        className="w-full h-12 pl-11 pr-12 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
-                      />
+                      <span className="text-xs sm:text-sm text-error font-semibold leading-snug">
+                        {error}
+                      </span>
+                    </div>
+                  )}
+
+                  {resendMessage && (
+                    <div className="p-3.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-xs sm:text-sm font-semibold text-[#1E3A8A]">
+                      {resendMessage}
+                    </div>
+                  )}
+
+                  {!sessionReady ? (
+                    /* FORM KIRIM ULANG TAUTAN PEMULIHAN (DENGAN COOLDOWN 60 DETIK) */
+                    <form
+                      onSubmit={handleRequestNewResetLink}
+                      className="flex flex-col gap-4"
+                      noValidate
+                    >
+                      <div className="p-3.5 rounded-xl bg-secondary-fixed/50 border border-secondary-container/40 text-xs sm:text-sm text-on-secondary-fixed font-medium leading-relaxed">
+                        Masukkan alamat email akun Anda di bawah ini untuk
+                        menerima tautan atur ulang kata sandi yang baru.
+                      </div>
+
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor="resend-reset-email"
+                          className="text-sm font-semibold text-on-surface"
+                        >
+                          Alamat Email Terdaftar{" "}
+                          <span className="text-error">*</span>
+                        </label>
+                        <div className="relative flex items-center">
+                          <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
+                            mail
+                          </span>
+                          <input
+                            id="resend-reset-email"
+                            type="email"
+                            inputMode="email"
+                            autoComplete="email"
+                            required
+                            disabled={resending}
+                            value={resendEmail}
+                            onChange={(e) => {
+                              setResendEmail(e.target.value);
+                              if (error) setError("");
+                            }}
+                            placeholder="nama@email.com"
+                            className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+
                       <button
-                        type="button"
-                        disabled={loading}
-                        onClick={() => setShowPassword((prev) => !prev)}
-                        aria-label={
-                          showPassword ? "Sembunyikan sandi" : "Tampilkan sandi"
-                        }
-                        className="absolute right-2 text-outline hover:text-on-surface transition-colors w-9 h-9 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                        type="submit"
+                        disabled={resending || cooldown > 0}
+                        className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
                       >
-                        <span className="material-symbols-outlined text-[20px]">
-                          {showPassword ? "visibility_off" : "visibility"}
+                        <span>
+                          {resending
+                            ? "Mengirim Tautan..."
+                            : cooldown > 0
+                              ? `Kirim Ulang Tautan (${cooldown}d)`
+                              : "Kirim Ulang Tautan Pemulihan"}
                         </span>
                       </button>
-                    </div>
-                  </div>
-
-                  {/* Konfirmasi Kata Sandi */}
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="confirm-new-password"
-                      className="text-sm font-semibold text-on-surface"
+                    </form>
+                  ) : (
+                    /* FORM SIMPAN KATA SANDI BARU */
+                    <form
+                      onSubmit={handleUpdatePassword}
+                      className="flex flex-col gap-4 sm:gap-5"
+                      noValidate
                     >
-                      Ulangi Kata Sandi Baru{" "}
-                      <span className="text-error">*</span>
-                    </label>
-                    <div className="relative flex items-center">
-                      <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
-                        lock_check
-                      </span>
-                      <input
-                        id="confirm-new-password"
-                        type={showPassword ? "text" : "password"}
-                        autoComplete="new-password"
-                        required
-                        disabled={loading}
-                        value={confirmPassword}
-                        onChange={(e) => {
-                          setConfirmPassword(e.target.value);
-                          if (error) setError("");
-                        }}
-                        placeholder="Ketik ulang kata sandi baru"
-                        className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
-                      />
-                    </div>
-                  </div>
+                      {/* Kata Sandi Baru */}
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor="new-password"
+                          className="text-sm font-semibold text-on-surface"
+                        >
+                          Kata Sandi Baru <span className="text-error">*</span>
+                        </label>
+                        <div className="relative flex items-center">
+                          <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
+                            lock
+                          </span>
+                          <input
+                            id="new-password"
+                            type={showPassword ? "text" : "password"}
+                            autoComplete="new-password"
+                            required
+                            disabled={loading}
+                            value={password}
+                            onChange={(e) => {
+                              setPassword(e.target.value);
+                              if (error) setError("");
+                            }}
+                            placeholder="Minimal 8 karakter"
+                            className="w-full h-12 pl-11 pr-12 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
+                          />
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={
+                              showPassword
+                                ? "Sembunyikan sandi"
+                                : "Tampilkan sandi"
+                            }
+                            className="absolute right-2 text-outline hover:text-on-surface transition-colors w-9 h-9 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                          >
+                            <span className="material-symbols-outlined text-[20px]">
+                              {showPassword ? "visibility_off" : "visibility"}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
 
-                  <button
-                    type="submit"
-                    disabled={loading}
-                    className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 mt-1 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    <span>
-                      {loading ? "Menyimpan..." : "Simpan Kata Sandi Baru"}
-                    </span>
-                    {!loading && (
-                      <span className="material-symbols-outlined text-[20px]">
-                        check
-                      </span>
-                    )}
-                  </button>
-                </form>
+                      {/* Konfirmasi Kata Sandi */}
+                      <div className="flex flex-col gap-1.5">
+                        <label
+                          htmlFor="confirm-new-password"
+                          className="text-sm font-semibold text-on-surface"
+                        >
+                          Ulangi Kata Sandi Baru{" "}
+                          <span className="text-error">*</span>
+                        </label>
+                        <div className="relative flex items-center">
+                          <span className="material-symbols-outlined absolute left-3.5 text-[20px] text-outline pointer-events-none">
+                            verified_user
+                          </span>
+                          <input
+                            id="confirm-new-password"
+                            type={showPassword ? "text" : "password"}
+                            autoComplete="new-password"
+                            required
+                            disabled={loading}
+                            value={confirmPassword}
+                            onChange={(e) => {
+                              setConfirmPassword(e.target.value);
+                              if (error) setError("");
+                            }}
+                            placeholder="Ketik ulang kata sandi baru"
+                            className="w-full h-12 pl-11 pr-4 rounded-xl text-base bg-surface-container-lowest text-on-surface border border-surface-dim focus:border-primary focus:ring-2 focus:ring-primary/20 focus:outline-none placeholder:text-outline disabled:opacity-60"
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="w-full h-12 bg-primary hover:bg-primary-container text-on-primary font-semibold text-base rounded-xl shadow-sm transition-all flex items-center justify-center gap-2 mt-1 active:scale-[0.99] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <span>
+                          {loading ? "Menyimpan..." : "Simpan Kata Sandi Baru"}
+                        </span>
+                        {!loading && (
+                          <span className="material-symbols-outlined text-[20px]">
+                            check
+                          </span>
+                        )}
+                      </button>
+                    </form>
+                  )}
+                </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </main>
