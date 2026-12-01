@@ -56,6 +56,65 @@ function getDeviceIcon(nama: string): string {
   return "electrical_services";
 }
 
+/**
+ * Awal hari ini (00:00:00 WIB / Asia/Jakarta) dalam format ISO UTC
+ */
+function getStartOfTodayWIB(): string {
+  const now = new Date();
+  const wibOffsetMs = 7 * 60 * 60 * 1000;
+  const wibDate = new Date(now.getTime() + wibOffsetMs);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - wibOffsetMs).toISOString();
+}
+
+/**
+ * Menghitung total akumulasi kWh perangkat hari ini dari array readings (ascending).
+ * Aman terhadap reset counter PZEM-004T (e_wh kembali ke 0 di tengah hari)
+ * dan tetap menghitung integrasi daya jika e_wh belum sempat naik 1 Wh.
+ */
+function calculateDeviceKwhToday(devReads: Reading[]): number {
+  if (devReads.length === 0) return 0;
+
+  if (devReads.length === 1) {
+    const watt = Math.max(0, Number(devReads[0].p) || 0);
+    return (watt * 15) / 3_600_000;
+  }
+
+  let totalWh = 0;
+  for (let idx = 1; idx < devReads.length; idx++) {
+    const prevWh = Number(devReads[idx - 1].e_wh) || 0;
+    const currWh = Number(devReads[idx].e_wh) || 0;
+
+    if (currWh >= prevWh) {
+      totalWh += currWh - prevWh;
+    } else {
+      // Terjadi reset pada penghitung energi PZEM-004T
+      totalWh += currWh;
+    }
+  }
+
+  if (totalWh === 0) {
+    let estimatedWh = 0;
+    for (let idx = 1; idx < devReads.length; idx++) {
+      const dtHours = Math.max(
+        0,
+        (new Date(devReads[idx].ts).getTime() -
+          new Date(devReads[idx - 1].ts).getTime()) /
+          3_600_000,
+      );
+      const validHours = Math.min(dtHours, 5 / 60);
+      const avgWatt =
+        (Math.max(0, Number(devReads[idx - 1].p) || 0) +
+          Math.max(0, Number(devReads[idx].p) || 0)) /
+        2;
+      estimatedWh += avgWatt * validHours;
+    }
+    return estimatedWh / 1000;
+  }
+
+  return totalWh / 1000;
+}
+
 export default function DashboardPage() {
   const supabase = useMemo(() => createClient(), []);
 
@@ -65,6 +124,7 @@ export default function DashboardPage() {
   const [ambangBiaya, setAmbangBiaya] = useState<number>(50000);
   const [chartUnit, setChartUnit] = useState<"rupiah" | "kwh">("rupiah");
   const [loading, setLoading] = useState<boolean>(true);
+  const [evalTimestamp, setEvalTimestamp] = useState<number>(() => Date.now());
 
   // State Slide-Over Drawer Troubleshooting Alat Offline
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
@@ -111,13 +171,14 @@ export default function DashboardPage() {
 
     if (userDevices.length === 0) {
       setReadings([]);
+      setEvalTimestamp(Date.now());
       setLoading(false);
       return;
     }
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const todayStartIso = getStartOfTodayWIB();
 
+    // Ambil 5000 pembacaan TERBARU hari ini terlebih dahulu agar data terkini tidak terpotong limit
     const { data: reads } = await supabase
       .from("readings")
       .select("*")
@@ -125,11 +186,13 @@ export default function DashboardPage() {
         "device_id",
         userDevices.map((d) => d.id),
       )
-      .gte("ts", todayStart.toISOString())
-      .order("ts", { ascending: true })
+      .gte("ts", todayStartIso)
+      .order("ts", { ascending: false })
       .limit(5000);
 
-    setReadings((reads as Reading[]) || []);
+    const chronologicalReads = ((reads as Reading[]) || []).reverse();
+    setReadings(chronologicalReads);
+    setEvalTimestamp(Date.now());
     setLoading(false);
   }, [supabase]);
 
@@ -140,7 +203,6 @@ export default function DashboardPage() {
   }, [fetchDashboardData]);
 
   // Evaluasi status setiap perangkat
-  const now = Date.now();
   const deviceStats = useMemo(() => {
     return devices.map((dev) => {
       const devReads = readings.filter((r) => r.device_id === dev.id);
@@ -149,14 +211,11 @@ export default function DashboardPage() {
 
       const isOffline =
         !dev.last_seen_at ||
-        now - new Date(dev.last_seen_at).getTime() > OFFLINE_THRESHOLD_MS;
+        evalTimestamp - new Date(dev.last_seen_at).getTime() >
+          OFFLINE_THRESHOLD_MS;
 
       const currentWatt = !isOffline && latest ? Number(latest.p) : 0;
-      const deltaWh =
-        devReads.length > 0
-          ? Math.max(0, Number(latest!.e_wh) - Number(devReads[0].e_wh))
-          : 0;
-      const kwhToday = deltaWh / 1000;
+      const kwhToday = calculateDeviceKwhToday(devReads);
       const costPerHour = (currentWatt / 1000) * tarif;
 
       const lastSeenFormatted = dev.last_seen_at
@@ -176,7 +235,7 @@ export default function DashboardPage() {
         hasReadings: devReads.length > 0,
       };
     });
-  }, [devices, readings, now, tarif]);
+  }, [devices, readings, evalTimestamp, tarif]);
 
   const offlineDevices = deviceStats.filter((d) => d.isOffline);
   const onlineDevices = deviceStats.filter((d) => !d.isOffline);
@@ -206,7 +265,7 @@ export default function DashboardPage() {
     return [...deviceStats].sort((a, b) => b.kwhToday - a.kwhToday)[0];
   }, [deviceStats]);
 
-  // Data Grafik Pemakaian Hari Ini (Rupiah vs kWh)
+  // Data Grafik Laju Pemakaian Hari Ini (Rp/jam vs kWh/jam)
   const chartData = useMemo(() => {
     return readings.slice(-24).map((r) => {
       const watt = Number(r.p);
@@ -221,7 +280,7 @@ export default function DashboardPage() {
           chartUnit === "rupiah"
             ? rupiahPerHour
             : Number(kwhPerHour.toFixed(3)),
-        watt,
+        watt: Math.round(watt),
       };
     });
   }, [readings, tarif, chartUnit]);
@@ -431,8 +490,8 @@ export default function DashboardPage() {
               </div>
               <div className="flex items-center gap-2 mt-2 flex-wrap">
                 <span className="text-xs sm:text-sm text-on-surface-variant font-medium">
-                  {totalKwhToday.toFixed(2).replace(".", ",")} kWh terukur •
-                  Daya aktif {Math.round(currentPowerTotal)} W
+                  Total {totalKwhToday.toFixed(3).replace(".", ",")} kWh terukur
+                  • Daya aktif {Math.round(currentPowerTotal)} W
                 </span>
                 <span className="bg-surface-container-high text-on-surface text-xs px-2 py-0.5 rounded font-semibold shrink-0">
                   Terukur
@@ -446,7 +505,8 @@ export default function DashboardPage() {
                   info
                 </span>
                 <span className="text-xs leading-snug">
-                  Dihitung dari {onlineDevices.length} alat aktif sejak 00:00
+                  Akumulasi dari {onlineDevices.length} alat aktif sejak 00:00
+                  WIB
                 </span>
               </div>
               {offlineDevices.length > 0 && (
@@ -589,28 +649,29 @@ export default function DashboardPage() {
 
         {/* 3. ROW 2: SPLIT 2 COLUMNS (CHART 7 COLS + DEVICES 5 COLS) */}
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 mb-6 items-start">
-          {/* Left Column: Grafik Pemakaian Hari Ini */}
+          {/* Left Column: Grafik Laju Pemakaian Hari Ini */}
           <div className="lg:col-span-7 bg-surface-container-lowest border border-outline-variant/80 p-4 sm:p-6 rounded-2xl flex flex-col justify-between shadow-2xs min-w-0">
             <div>
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 pb-4 border-b border-outline-variant/50">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="font-bold text-base sm:text-lg text-on-surface">
-                      Grafik Pemakaian Hari Ini
+                      Grafik Laju Pemakaian Hari Ini
                     </h3>
                     <span className="bg-surface-container text-on-surface-variant text-xs px-2 py-0.5 rounded font-semibold shrink-0">
                       {chartUnit === "rupiah"
-                        ? "Estimasi Biaya"
-                        : "Energi Terukur"}
+                        ? "Laju Biaya / Jam"
+                        : "Laju Daya (kWh/jam)"}
                     </span>
                   </div>
                   <p className="text-xs sm:text-sm text-on-surface-variant mt-0.5">
-                    Pemantauan per pembacaan untuk {devices.length} alat
-                    terhubung
+                    {chartUnit === "rupiah"
+                      ? `Laju pengeluaran per jam untuk ${devices.length} alat terhubung`
+                      : `Laju daya sesaat (1 kWh/jam = 1.000 W) dari ${devices.length} alat terhubung`}
                   </p>
                 </div>
 
-                {/* Toggle Switcher Rupiah / kWh */}
+                {/* Toggle Switcher Rp/jam vs kWh/jam */}
                 <div className="bg-surface-container p-1 rounded-xl flex items-center self-start sm:self-auto border border-outline-variant/60 shrink-0">
                   <button
                     type="button"
@@ -621,7 +682,7 @@ export default function DashboardPage() {
                         : "bg-transparent text-on-surface-variant font-medium hover:text-on-surface"
                     }`}
                   >
-                    Rupiah (Aktif)
+                    Rp / jam
                   </button>
                   <button
                     type="button"
@@ -632,7 +693,7 @@ export default function DashboardPage() {
                         : "bg-transparent text-on-surface-variant font-medium hover:text-on-surface"
                     }`}
                   >
-                    kWh
+                    kWh / jam
                   </button>
                 </div>
               </div>
@@ -643,7 +704,7 @@ export default function DashboardPage() {
                   <ResponsiveContainer width="100%" height="100%">
                     <AreaChart
                       data={chartData}
-                      margin={{ top: 8, right: 8, left: -16, bottom: 0 }}
+                      margin={{ top: 8, right: 8, left: -10, bottom: 0 }}
                     >
                       <defs>
                         <linearGradient
@@ -681,7 +742,7 @@ export default function DashboardPage() {
                         tick={{ fontSize: 11, fill: "#444653" }}
                         axisLine={false}
                         tickLine={false}
-                        width={52}
+                        width={56}
                         tickFormatter={(val) =>
                           chartUnit === "rupiah" ? `Rp ${val}` : `${val}`
                         }
@@ -693,12 +754,19 @@ export default function DashboardPage() {
                           borderRadius: "12px",
                           fontSize: "12px",
                         }}
-                        formatter={(value: unknown) => [
-                          chartUnit === "rupiah"
-                            ? `Rp ${Number(value).toLocaleString("id-ID")}/jam`
-                            : `${value} kWh/jam`,
-                          chartUnit === "rupiah" ? "Laju Biaya" : "Laju Energi",
-                        ]}
+                        formatter={(
+                          value: unknown,
+                          _name: unknown,
+                          item: { payload?: { watt?: number } },
+                        ) => {
+                          const wattVal = item?.payload?.watt ?? 0;
+                          return [
+                            chartUnit === "rupiah"
+                              ? `Rp ${Number(value).toLocaleString("id-ID")}/jam (${wattVal} W)`
+                              : `${Number(value).toFixed(3).replace(".", ",")} kWh/jam (${wattVal} W)`,
+                            chartUnit === "rupiah" ? "Laju Biaya" : "Laju Daya",
+                          ];
+                        }}
                       />
                       <Area
                         type="monotone"

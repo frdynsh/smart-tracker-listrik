@@ -157,11 +157,12 @@ export default function PantauPage() {
       startTime.setHours(0, 0, 0, 0);
     }
 
+    // Ambil 5000 pembacaan TERBARU terlebih dahulu agar data terkini tidak terpotong
     let query = supabase
       .from("readings")
       .select("*")
       .gte("ts", startTime.toISOString())
-      .order("ts", { ascending: true })
+      .order("ts", { ascending: false })
       .limit(5000);
 
     if (selectedDevice !== "all") {
@@ -171,7 +172,8 @@ export default function PantauPage() {
     }
 
     const { data: reads } = await query;
-    setReadings((reads as Reading[]) || []);
+    const chronologicalReads = ((reads as Reading[]) || []).reverse();
+    setReadings(chronologicalReads);
     setLoading(false);
   }, [supabase, range, selectedDevice]);
 
