@@ -2,6 +2,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import AppShell from "@/components/AppShell";
 import { createClient } from "@/lib/supabase/supabase";
 import {
@@ -40,19 +41,81 @@ interface DeviceSeriesConfig {
   dayaNominal: number;
   color: string;
   dashed: boolean;
+  isOnline: boolean;
 }
 
 const OFFLINE_THRESHOLD_MS = 120_000;
 const ITEMS_PER_PAGE = 5;
 
-// Palet warna konsisten dengan Stitch untuk membedakan garis tiap perangkat
 const DEVICE_LINE_PALETTE = [
-  { color: "#0D9488", dashed: false }, // Teal (Alat 1)
-  { color: "#9B4500", dashed: false }, // Warm Amber / Secondary (Alat 2)
-  { color: "#757684", dashed: true }, // Warm Slate Dashed (Alat 3)
-  { color: "#6366F1", dashed: false }, // Indigo (Alat 4)
-  { color: "#005826", dashed: true }, // Deep Forest (Alat 5)
+  { color: "#0D9488", dashed: false },
+  { color: "#9B4500", dashed: false },
+  { color: "#757684", dashed: true },
+  { color: "#6366F1", dashed: false },
+  { color: "#005826", dashed: true },
 ];
+
+function getRangeStartWIB(range: "today" | "7d" | "30d"): string {
+  const now = new Date();
+  const wibOffsetMs = 7 * 60 * 60 * 1000;
+  const wibDate = new Date(now.getTime() + wibOffsetMs);
+  wibDate.setUTCHours(0, 0, 0, 0);
+
+  if (range === "7d") {
+    wibDate.setUTCDate(wibDate.getUTCDate() - 7);
+  } else if (range === "30d") {
+    wibDate.setUTCDate(wibDate.getUTCDate() - 30);
+  }
+
+  return new Date(wibDate.getTime() - wibOffsetMs).toISOString();
+}
+
+function calculateSafeKwh(devReads: Reading[]): number {
+  if (devReads.length === 0) return 0;
+
+  if (devReads.length === 1) {
+    const watt = Math.max(0, Number(devReads[0].p) || 0);
+    return (watt * 15) / 3_600_000;
+  }
+
+  let totalWh = 0;
+  for (let idx = 1; idx < devReads.length; idx++) {
+    const prevWh = Number(devReads[idx - 1].e_wh) || 0;
+    const currWh = Number(devReads[idx].e_wh) || 0;
+
+    if (currWh >= prevWh) {
+      totalWh += currWh - prevWh;
+    } else {
+      totalWh += currWh;
+    }
+  }
+
+  if (totalWh === 0) {
+    let estimatedWh = 0;
+    for (let idx = 1; idx < devReads.length; idx++) {
+      const dtHours = Math.max(
+        0,
+        (new Date(devReads[idx].ts).getTime() -
+          new Date(devReads[idx - 1].ts).getTime()) /
+          3_600_000,
+      );
+      const validHours = Math.min(dtHours, 5 / 60);
+      const avgWatt =
+        (Math.max(0, Number(devReads[idx - 1].p) || 0) +
+          Math.max(0, Number(devReads[idx].p) || 0)) /
+        2;
+      estimatedWh += avgWatt * validHours;
+    }
+    return estimatedWh / 1000;
+  }
+
+  return totalWh / 1000;
+}
+
+function formatWattID(watt: number): string {
+  if (watt >= 10) return `${Math.round(watt)} W`;
+  return `${watt.toFixed(1).replace(".", ",")} W`;
+}
 
 export default function PantauPage() {
   const supabase = useMemo(() => createClient(), []);
@@ -94,7 +157,6 @@ export default function PantauPage() {
     };
   }, []);
 
-  // Reset halaman tabel ke 1 saat filter rentang atau perangkat berubah
   useEffect(() => {
     setTablePage(1);
   }, [range, selectedDevice]);
@@ -135,7 +197,6 @@ export default function PantauPage() {
 
     const devIds = userDevices.map((d) => d.id);
 
-    // Cek ketersediaan data > 21 hari milik perangkat user untuk tombol 30 Hari
     const twentyOneDaysAgo = new Date();
     twentyOneDaysAgo.setDate(twentyOneDaysAgo.getDate() - 21);
     const { count: oldCount } = await supabase
@@ -145,25 +206,15 @@ export default function PantauPage() {
       .lt("ts", twentyOneDaysAgo.toISOString());
     setHas30DayData((oldCount || 0) > 0);
 
-    // Hitung awal rentang waktu
-    const startTime = new Date();
-    if (range === "today") {
-      startTime.setHours(0, 0, 0, 0);
-    } else if (range === "7d") {
-      startTime.setDate(startTime.getDate() - 7);
-      startTime.setHours(0, 0, 0, 0);
-    } else {
-      startTime.setDate(startTime.getDate() - 30);
-      startTime.setHours(0, 0, 0, 0);
-    }
+    const startTimeIso = getRangeStartWIB(range);
+    const fetchLimit = range === "today" ? 5000 : 25000;
 
-    // Ambil 5000 pembacaan TERBARU terlebih dahulu agar data terkini tidak terpotong
     let query = supabase
       .from("readings")
-      .select("*")
-      .gte("ts", startTime.toISOString())
+      .select("id, device_id, ts, v, i, p, e_wh")
+      .gte("ts", startTimeIso)
       .order("ts", { ascending: false })
-      .limit(5000);
+      .limit(fetchLimit);
 
     if (selectedDevice !== "all") {
       query = query.eq("device_id", selectedDevice);
@@ -189,16 +240,21 @@ export default function PantauPage() {
     return map;
   }, [devices]);
 
-  // Konfigurasi seri warna per perangkat
   const deviceSeriesList: DeviceSeriesConfig[] = useMemo(() => {
+    const now = Date.now();
     return devices.map((dev, idx) => {
       const style = DEVICE_LINE_PALETTE[idx % DEVICE_LINE_PALETTE.length];
+      const isOnline = Boolean(
+        dev.last_seen_at &&
+        now - new Date(dev.last_seen_at).getTime() <= OFFLINE_THRESHOLD_MS,
+      );
       return {
         id: dev.id,
         nama: dev.nama,
         dayaNominal: dev.daya_nominal_w || 50,
         color: style.color,
         dashed: style.dashed,
+        isOnline,
       };
     });
   }, [devices]);
@@ -209,15 +265,13 @@ export default function PantauPage() {
   }, [deviceSeriesList, selectedDevice]);
 
   const onlineCount = useMemo(() => {
-    const now = Date.now();
-    return devices.filter(
-      (d) =>
-        d.last_seen_at &&
-        now - new Date(d.last_seen_at).getTime() <= OFFLINE_THRESHOLD_MS,
-    ).length;
-  }, [devices]);
+    return deviceSeriesList.filter((d) => d.isOnline).length;
+  }, [deviceSeriesList]);
 
-  // Agregasi data grafik per slot waktu (memisahkan seri tiap perangkat + total akumulasi)
+  const offlineDevices = useMemo(() => {
+    return deviceSeriesList.filter((d) => !d.isOnline);
+  }, [deviceSeriesList]);
+
   const {
     chartData,
     peakPoint,
@@ -226,6 +280,7 @@ export default function PantauPage() {
     avgCostPerHour,
     avgKwhPerHour,
     peakHourWindow,
+    peakHourAvgWatt,
     lastUpdatedText,
   } = useMemo(() => {
     if (readings.length === 0) {
@@ -237,11 +292,11 @@ export default function PantauPage() {
         avgCostPerHour: 0,
         avgKwhPerHour: 0,
         peakHourWindow: "-",
+        peakHourAvgWatt: 0,
         lastUpdatedText: "Belum ada data",
       };
     }
 
-    // 1. Hitung energi terukur kumulatif per perangkat dalam rentang terpilih
     const byDevice = new Map<string, Reading[]>();
     readings.forEach((r) => {
       const list = byDevice.get(r.device_id) || [];
@@ -251,49 +306,49 @@ export default function PantauPage() {
 
     let sumKwh = 0;
     byDevice.forEach((list) => {
-      if (list.length > 1) {
-        const deltaWh = Math.max(
-          0,
-          Number(list[list.length - 1].e_wh) - Number(list[0].e_wh),
-        );
-        sumKwh += deltaWh / 1000;
-      } else if (list.length === 1) {
-        sumKwh += Math.max(0, Number(list[0].p) / 1000);
-      }
+      sumKwh += calculateSafeKwh(list);
     });
 
-    // 2. Kelompokkan pembacaan per slot waktu & per device_id
+    const wibOffsetMs = 7 * 60 * 60 * 1000;
     const bucketMap = new Map<
       string,
       {
         label: string;
         sortKey: number;
-        hourNum: number;
         perDeviceWatt: Map<string, { sum: number; count: number }>;
       }
     >();
 
+    const hourlyStats = new Map<
+      number,
+      Map<string, { sum: number; count: number }>
+    >();
+
     readings.forEach((r) => {
-      const dateObj = new Date(r.ts);
+      const rawDate = new Date(r.ts);
+      const wibDate = new Date(rawDate.getTime() + wibOffsetMs);
+      const wibHour = wibDate.getUTCHours();
+      const wattVal = Math.max(0, Number(r.p) || 0);
+
       const label =
         range === "today"
-          ? `${String(dateObj.getHours()).padStart(2, "0")}.00`
-          : dateObj.toLocaleDateString("id-ID", {
+          ? `${String(wibHour).padStart(2, "0")}.00`
+          : rawDate.toLocaleDateString("id-ID", {
+              timeZone: "Asia/Jakarta",
               day: "2-digit",
               month: "short",
             });
 
       const key =
         range === "today"
-          ? `${dateObj.getFullYear()}-${dateObj.getMonth()}-${dateObj.getDate()}-${dateObj.getHours()}`
-          : `${dateObj.getFullYear()}-${dateObj.getMonth()}-${dateObj.getDate()}`;
+          ? `${wibDate.getUTCFullYear()}-${wibDate.getUTCMonth()}-${wibDate.getUTCDate()}-${wibHour}`
+          : `${wibDate.getUTCFullYear()}-${wibDate.getUTCMonth()}-${wibDate.getUTCDate()}`;
 
       let bucket = bucketMap.get(key);
       if (!bucket) {
         bucket = {
           label,
-          sortKey: dateObj.getTime(),
-          hourNum: dateObj.getHours(),
+          sortKey: rawDate.getTime(),
           perDeviceWatt: new Map(),
         };
         bucketMap.set(key, bucket);
@@ -303,19 +358,27 @@ export default function PantauPage() {
         sum: 0,
         count: 0,
       };
-      devAcc.sum += Number(r.p);
+      devAcc.sum += wattVal;
       devAcc.count += 1;
       bucket.perDeviceWatt.set(r.device_id, devAcc);
+
+      let devMapForHour = hourlyStats.get(wibHour);
+      if (!devMapForHour) {
+        devMapForHour = new Map();
+        hourlyStats.set(wibHour, devMapForHour);
+      }
+      const hAcc = devMapForHour.get(r.device_id) || { sum: 0, count: 0 };
+      hAcc.sum += wattVal;
+      hAcc.count += 1;
+      devMapForHour.set(r.device_id, hAcc);
     });
 
-    // 3. Susun titik data grafik dengan kolom dinamis dev_<deviceId> + total nilai
     const formattedChart = Array.from(bucketMap.values())
       .sort((a, b) => a.sortKey - b.sortKey)
       .map((b) => {
         let totalAvgWatt = 0;
         const point: Record<string, string | number> = {
           waktu: b.label,
-          hourNum: b.hourNum,
         };
 
         activeSeriesList.forEach((ser) => {
@@ -348,21 +411,43 @@ export default function PantauPage() {
       }
     });
 
+    // Hitung Jam Paling Ramai dari seluruh riwayat periode terpilih (termasuk daya standby > 0 W)
+    let busiestHour = 0;
+    let busiestHourWatt = 0;
+
+    hourlyStats.forEach((devMapForHour, hour) => {
+      let totalHourWatt = 0;
+      activeSeriesList.forEach((ser) => {
+        const acc = devMapForHour.get(ser.id);
+        if (acc && acc.count > 0) {
+          totalHourWatt += acc.sum / acc.count;
+        }
+      });
+
+      if (totalHourWatt > busiestHourWatt) {
+        busiestHourWatt = totalHourWatt;
+        busiestHour = hour;
+      }
+    });
+
+    const peakWindow =
+      busiestHourWatt > 0
+        ? `${String(busiestHour).padStart(2, "0")}.00 – ${String(
+            (busiestHour + 1) % 24,
+          ).padStart(2, "0")}.00`
+        : readings.length > 0
+          ? "0 W (Mati)"
+          : "-";
+
     const costTotal = sumKwh * tarif;
     const activeSlots = Math.max(1, formattedChart.length);
     const avgRp = costTotal / activeSlots;
     const avgKwh = sumKwh / activeSlots;
 
-    const peakHour = maxItem ? Number(maxItem.hourNum) : 0;
-    const peakWindow = maxItem
-      ? `${String(peakHour).padStart(2, "0")}.00 – ${String(
-          (peakHour + 2) % 24,
-        ).padStart(2, "0")}.00`
-      : "-";
-
     const latestTs = new Date(
       readings[readings.length - 1].ts,
     ).toLocaleTimeString("id-ID", {
+      timeZone: "Asia/Jakarta",
       hour: "2-digit",
       minute: "2-digit",
     });
@@ -375,11 +460,11 @@ export default function PantauPage() {
       avgCostPerHour: avgRp,
       avgKwhPerHour: avgKwh,
       peakHourWindow: peakWindow,
+      peakHourAvgWatt: busiestHourWatt,
       lastUpdatedText: `${latestTs} WIB`,
     };
   }, [readings, range, tarif, unit, activeSeriesList]);
 
-  // Pagination untuk tabel log sensor (terbaru di atas)
   const reversedReadings = useMemo(() => {
     return readings.slice().reverse();
   }, [readings]);
@@ -397,6 +482,11 @@ export default function PantauPage() {
 
   const selectedDeviceObj =
     selectedDevice !== "all" ? deviceMap.get(selectedDevice) : null;
+
+  const selectedDeviceSeries =
+    selectedDevice !== "all"
+      ? deviceSeriesList.find((s) => s.id === selectedDevice)
+      : null;
 
   const selectedDeviceLabel = selectedDeviceObj
     ? `${selectedDeviceObj.nama}${
@@ -439,7 +529,6 @@ export default function PantauPage() {
             </p>
           </div>
 
-          {/* Active Device Snapshot Pill */}
           <div className="w-full sm:w-auto flex items-center gap-3 bg-surface-container-lowest border border-outline-variant/70 px-3.5 sm:px-4 py-2.5 rounded-xl shadow-2xs self-start md:self-auto shrink-0">
             <div className="w-9 h-9 rounded-lg bg-surface-container flex items-center justify-center text-primary-container shrink-0">
               <span className="material-symbols-outlined text-[22px]">
@@ -451,16 +540,51 @@ export default function PantauPage() {
                 Status Jaringan Sensor
               </span>
               <span className="text-sm text-on-surface font-semibold flex items-center gap-1.5 whitespace-nowrap">
-                <span className="w-2 h-2 rounded-full bg-primary-container shrink-0" />
-                {onlineCount} dari {devices.length} Colokan Aktif
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    devices.length === 0
+                      ? "bg-outline-variant"
+                      : onlineCount === devices.length
+                        ? "bg-primary-container"
+                        : onlineCount > 0
+                          ? "bg-secondary"
+                          : "bg-error"
+                  }`}
+                />
+                {devices.length === 0
+                  ? "Belum ada colokan terpasang"
+                  : `${onlineCount} dari ${devices.length} Colokan Aktif`}
               </span>
             </div>
           </div>
         </div>
 
+        {/* BANNER INFO JIKA ADA ALAT OFFLINE (> 2 MENIT) */}
+        {!loading && devices.length > 0 && offlineDevices.length > 0 && (
+          <div className="w-full bg-secondary-fixed/40 border border-secondary/30 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs sm:text-sm">
+            <div className="flex items-start sm:items-center gap-2.5 text-on-surface min-w-0">
+              <span className="material-symbols-outlined text-[20px] text-secondary shrink-0 mt-0.5 sm:mt-0">
+                wifi_off
+              </span>
+              <p className="leading-snug">
+                <strong className="font-bold">
+                  {offlineDevices.map((d) => d.nama).join(", ")}
+                </strong>{" "}
+                sedang tidak mengirim data (&gt; 2 menit). Grafik tetap
+                menampilkan catatan riwayat yang sudah tersimpan.
+              </p>
+            </div>
+            <Link
+              href="/perangkat"
+              className="text-xs font-bold text-primary hover:underline whitespace-nowrap self-end sm:self-auto shrink-0"
+            >
+              Cek perangkat →
+            </Link>
+          </div>
+        )}
+
         {/* 2. CONTROL & FILTER TOOLBAR */}
         <div className="w-full bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-3.5 sm:p-4 shadow-2xs flex flex-col lg:flex-row lg:flex-wrap lg:items-center justify-between gap-3 sm:gap-4">
-          {/* Left: Time Duration Selector */}
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span className="text-xs font-semibold text-on-surface-variant mr-0.5">
               Rentang:
@@ -508,7 +632,6 @@ export default function PantauPage() {
             </button>
           </div>
 
-          {/* Middle: Responsive Device Selector Dropdown */}
           <div
             ref={dropdownRef}
             className="relative w-full sm:w-auto sm:min-w-[230px] sm:max-w-[300px] min-w-0"
@@ -518,8 +641,9 @@ export default function PantauPage() {
               aria-haspopup="listbox"
               aria-expanded={deviceDropdownOpen}
               aria-label="Pilih Perangkat Terpantau"
+              disabled={devices.length === 0}
               onClick={() => setDeviceDropdownOpen((prev) => !prev)}
-              className="w-full h-11 px-3.5 rounded-lg bg-surface hover:bg-surface-container border border-outline-variant/60 text-on-surface text-xs sm:text-sm font-semibold transition-colors flex items-center justify-between gap-2 cursor-pointer focus:outline-none focus:border-primary"
+              className="w-full h-11 px-3.5 rounded-lg bg-surface hover:bg-surface-container disabled:opacity-60 disabled:cursor-not-allowed border border-outline-variant/60 text-on-surface text-xs sm:text-sm font-semibold transition-colors flex items-center justify-between gap-2 cursor-pointer focus:outline-none focus:border-primary"
             >
               <span className="flex items-center gap-2 min-w-0">
                 <span className="material-symbols-outlined text-primary-container text-[20px] shrink-0">
@@ -538,11 +662,11 @@ export default function PantauPage() {
               </span>
             </button>
 
-            {deviceDropdownOpen && (
+            {deviceDropdownOpen && devices.length > 0 && (
               <ul
                 role="listbox"
                 aria-label="Daftar Perangkat Terpantau"
-                className="absolute left-0 right-0 sm:right-auto sm:min-w-full sm:w-max sm:max-w-[340px] mt-1.5 max-h-64 overflow-y-auto rounded-xl bg-surface-container-lowest border border-outline-variant/80 shadow-lg py-1.5 z-30"
+                className="absolute left-0 right-0 sm:right-auto sm:min-w-full sm:w-max sm:max-w-[360px] mt-1.5 max-h-64 overflow-y-auto rounded-xl bg-surface-container-lowest border border-outline-variant/80 shadow-lg py-1.5 z-30"
               >
                 <li role="option" aria-selected={selectedDevice === "all"}>
                   <button
@@ -570,7 +694,9 @@ export default function PantauPage() {
 
                 {devices.map((d, idx) => {
                   const isSelected = selectedDevice === d.id;
+                  const serInfo = deviceSeriesList[idx];
                   const serColor =
+                    serInfo?.color ||
                     DEVICE_LINE_PALETTE[idx % DEVICE_LINE_PALETTE.length].color;
 
                   return (
@@ -596,6 +722,11 @@ export default function PantauPage() {
                             {d.nama}
                             {d.jenis_beban ? ` (${d.jenis_beban})` : ""}
                           </span>
+                          {serInfo && !serInfo.isOnline && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-error-container text-on-error-container font-bold shrink-0">
+                              Offline
+                            </span>
+                          )}
                         </div>
                         {isSelected && (
                           <span className="material-symbols-outlined text-[18px] text-primary shrink-0">
@@ -610,7 +741,6 @@ export default function PantauPage() {
             )}
           </div>
 
-          {/* Right: Metric Unit Toggle & View Mode */}
           <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
             {!showTable && (
               <div className="flex items-center bg-surface p-1 rounded-lg border border-outline-variant/50 shrink-0">
@@ -657,7 +787,6 @@ export default function PantauPage() {
         {/* 3. MAIN CHART OR TABLE CONTAINER */}
         {!showTable ? (
           <div className="w-full bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-6 lg:p-7 shadow-2xs flex flex-col gap-5 sm:gap-6 min-w-0">
-            {/* Header of Chart Section */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex flex-col min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -687,10 +816,31 @@ export default function PantauPage() {
               </div>
             </div>
 
-            {/* Chart Canvas Area (Multi-Device Composed Line & Area Chart) */}
             <div className="relative w-full h-72 sm:h-80 min-w-0">
               {loading ? (
                 <div className="w-full h-full rounded-xl bg-surface-container-low animate-pulse" />
+              ) : devices.length === 0 ? (
+                <div className="w-full h-full rounded-xl bg-surface-container-low border border-outline-variant/50 flex flex-col items-center justify-center text-center p-5 sm:p-6">
+                  <span className="material-symbols-outlined text-[38px] text-primary-container mb-2">
+                    electrical_services
+                  </span>
+                  <p className="text-sm sm:text-base font-bold text-on-surface">
+                    Belum ada perangkat colokan pintar terdaftar
+                  </p>
+                  <p className="text-xs sm:text-sm text-on-surface-variant mt-1 max-w-md leading-relaxed">
+                    Daftarkan stiker QR perangkat Anda terlebih dahulu agar
+                    riwayat pemakaian listrik mulai tercatat otomatis.
+                  </p>
+                  <Link
+                    href="/perangkat"
+                    className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-primary-container text-on-primary text-xs sm:text-sm font-bold shadow-2xs hover:opacity-95 transition-opacity"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">
+                      qr_code_scanner
+                    </span>
+                    <span>Tambah Perangkat Sekarang</span>
+                  </Link>
+                </div>
               ) : chartData.length > 0 ? (
                 <>
                   {peakPoint && Number(peakPoint.nilai) > 0 && (
@@ -702,7 +852,7 @@ export default function PantauPage() {
                         Puncak:{" "}
                         {unit === "rupiah"
                           ? `Rp ${Number(peakPoint.rpRate).toLocaleString("id-ID")} / jam`
-                          : `${peakPoint.kwhRate} kWh / jam`}{" "}
+                          : `${String(peakPoint.kwhRate).replace(".", ",")} kWh / jam`}{" "}
                         ({peakPoint.waktu})
                       </span>
                     </div>
@@ -757,7 +907,9 @@ export default function PantauPage() {
                         tickLine={false}
                         width={56}
                         tickFormatter={(val) =>
-                          unit === "rupiah" ? `Rp ${val}` : `${val}`
+                          unit === "rupiah"
+                            ? `Rp ${val}`
+                            : `${String(val).replace(".", ",")}`
                         }
                       />
                       <Tooltip
@@ -772,12 +924,11 @@ export default function PantauPage() {
                           const formattedVal =
                             unit === "rupiah"
                               ? `Rp ${Number(value).toLocaleString("id-ID")} / jam`
-                              : `${value} kWh / jam`;
+                              : `${String(value).replace(".", ",")} kWh / jam`;
                           return [formattedVal, String(name)];
                         }}
                       />
 
-                      {/* Garis individual per perangkat saat mode "Semua Perangkat" */}
                       {isMultiAllView &&
                         activeSeriesList.map((ser) => (
                           <Line
@@ -798,7 +949,6 @@ export default function PantauPage() {
                           />
                         ))}
 
-                      {/* Area + Garis Utama Total Akumulasi / Perangkat Terpilih */}
                       <Area
                         type="monotone"
                         dataKey="nilai"
@@ -808,18 +958,17 @@ export default function PantauPage() {
                             : selectedDeviceObj?.nama || "Total Pemakaian"
                         }
                         stroke={
-                          selectedDeviceObj && activeSeriesList[0]
-                            ? activeSeriesList[0].color
+                          selectedDeviceSeries
+                            ? selectedDeviceSeries.color
                             : "#1e40af"
                         }
                         fill="url(#primaryAreaGrad)"
                         strokeWidth={3.2}
                         activeDot={{
                           r: 6,
-                          fill:
-                            selectedDeviceObj && activeSeriesList[0]
-                              ? activeSeriesList[0].color
-                              : "#1e40af",
+                          fill: selectedDeviceSeries
+                            ? selectedDeviceSeries.color
+                            : "#1e40af",
                           stroke: "#ffffff",
                           strokeWidth: 2,
                         }}
@@ -831,8 +980,8 @@ export default function PantauPage() {
                           y={Number(peakPoint.nilai)}
                           r={6}
                           fill={
-                            selectedDeviceObj && activeSeriesList[0]
-                              ? activeSeriesList[0].color
+                            selectedDeviceSeries
+                              ? selectedDeviceSeries.color
                               : "#1e40af"
                           }
                           stroke="#ffffff"
@@ -858,18 +1007,15 @@ export default function PantauPage() {
               )}
             </div>
 
-            {/* Chart Detailed Legend Bar (Selaras Stitch) */}
             <div className="pt-4 border-t border-surface-container flex flex-wrap items-center justify-between gap-3 sm:gap-4">
               <div className="flex flex-wrap items-center gap-x-5 gap-y-2 min-w-0">
-                {/* Total / Selected Primary Legend */}
                 <div className="flex items-center gap-2">
                   <span
                     className="w-3.5 h-3.5 rounded-full shrink-0"
                     style={{
-                      backgroundColor:
-                        selectedDeviceObj && activeSeriesList[0]
-                          ? activeSeriesList[0].color
-                          : "#1e40af",
+                      backgroundColor: selectedDeviceSeries
+                        ? selectedDeviceSeries.color
+                        : "#1e40af",
                     }}
                   />
                   <span className="text-xs sm:text-sm text-on-surface font-bold">
@@ -884,7 +1030,6 @@ export default function PantauPage() {
                   </span>
                 </div>
 
-                {/* Daftar Legenda Warna Tiap Perangkat saat mode "Semua Perangkat" */}
                 {isMultiAllView && (
                   <>
                     <div className="h-4 w-px bg-outline-variant/50 hidden sm:block" />
@@ -911,7 +1056,7 @@ export default function PantauPage() {
                           {ser.nama}
                         </span>
                         <span className="text-xs text-on-surface-variant">
-                          - {ser.dayaNominal} Watt
+                          • {ser.dayaNominal} Watt
                         </span>
                       </button>
                     ))}
@@ -919,7 +1064,6 @@ export default function PantauPage() {
                 )}
               </div>
 
-              {/* Quick Explanation Tag */}
               <div className="flex items-center gap-1.5 text-on-surface-variant">
                 <span className="material-symbols-outlined text-[17px] text-secondary shrink-0">
                   info
@@ -936,7 +1080,6 @@ export default function PantauPage() {
             </div>
           </div>
         ) : (
-          /* MODE TABEL LOG SENSOR PZEM-004T DENGAN PAGINATION */
           <div className="w-full bg-surface-container-lowest border border-outline-variant/70 rounded-xl shadow-2xs overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-outline-variant/50 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -996,22 +1139,24 @@ export default function PantauPage() {
                           className="hover:bg-surface-container-low/60 transition-colors"
                         >
                           <td className="px-4 sm:px-5 py-3 whitespace-nowrap text-on-surface">
-                            {new Date(r.ts).toLocaleString("id-ID")}
+                            {new Date(r.ts).toLocaleString("id-ID", {
+                              timeZone: "Asia/Jakarta",
+                            })}
                           </td>
                           <td className="px-4 sm:px-5 py-3 font-semibold text-on-surface whitespace-nowrap">
                             {dev?.nama || "Perangkat IoT"}
                           </td>
                           <td className="px-4 sm:px-5 py-3 text-on-surface-variant whitespace-nowrap">
-                            {Number(r.v).toFixed(1)} V
+                            {Number(r.v).toFixed(1).replace(".", ",")} V
                           </td>
                           <td className="px-4 sm:px-5 py-3 text-on-surface-variant whitespace-nowrap">
-                            {Number(r.i).toFixed(2)} A
+                            {Number(r.i).toFixed(2).replace(".", ",")} A
                           </td>
                           <td className="px-4 sm:px-5 py-3 font-bold text-primary-container whitespace-nowrap">
-                            {Number(r.p).toFixed(1)} W
+                            {Number(r.p).toFixed(1).replace(".", ",")} W
                           </td>
                           <td className="px-4 sm:px-5 py-3 text-on-surface-variant whitespace-nowrap">
-                            {Number(r.e_wh).toFixed(1)} Wh
+                            {Number(r.e_wh).toFixed(1).replace(".", ",")} Wh
                           </td>
                         </tr>
                       );
@@ -1021,7 +1166,6 @@ export default function PantauPage() {
               </table>
             </div>
 
-            {/* Pagination Footer Controls */}
             {reversedReadings.length > ITEMS_PER_PAGE && (
               <div className="px-4 sm:px-5 py-3.5 bg-surface-container-low/60 border-t border-outline-variant/50 flex flex-col sm:flex-row items-center justify-between gap-3">
                 <span className="text-xs text-on-surface-variant font-medium">
@@ -1078,7 +1222,6 @@ export default function PantauPage() {
 
         {/* 4. BOTTOM ROW: 4 PLAIN-LANGUAGE STAT CARDS */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Stat Card 1: Biaya Periode Terpilih */}
           <div className="bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between h-full min-w-0">
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
@@ -1113,7 +1256,6 @@ export default function PantauPage() {
             </div>
           </div>
 
-          {/* Stat Card 2: Listrik Terpakai */}
           <div className="bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between h-full min-w-0">
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
@@ -1126,7 +1268,7 @@ export default function PantauPage() {
               </div>
               <div className="mt-1 flex items-baseline gap-1.5">
                 <span className="font-extrabold text-[26px] sm:text-[32px] leading-tight text-on-surface tracking-tight">
-                  {totalKwh.toFixed(2).replace(".", ",")}
+                  {totalKwh.toFixed(3).replace(".", ",")}
                 </span>
                 <span className="text-base sm:text-lg text-on-surface-variant font-semibold">
                   kWh
@@ -1143,12 +1285,13 @@ export default function PantauPage() {
             </div>
           </div>
 
-          {/* Stat Card 3: Rata-rata per Jam */}
           <div className="bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between h-full min-w-0">
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm text-on-surface-variant font-semibold">
-                  Rata-rata per Jam
+                  {range === "today"
+                    ? "Rata-rata per Jam"
+                    : "Rata-rata per Hari"}
                 </span>
                 <span className="w-2 h-2 rounded-full bg-outline-variant shrink-0" />
               </div>
@@ -1157,7 +1300,7 @@ export default function PantauPage() {
                   Rp {Math.round(avgCostPerHour).toLocaleString("id-ID")}
                 </span>
                 <span className="text-sm text-on-surface-variant font-semibold">
-                  / jam
+                  {range === "today" ? "/ jam" : "/ hari"}
                 </span>
               </div>
             </div>
@@ -1166,13 +1309,12 @@ export default function PantauPage() {
                 equalizer
               </span>
               <span className="text-xs font-medium">
-                ± {avgKwhPerHour.toFixed(2).replace(".", ",")} kWh saat alat
+                ± {avgKwhPerHour.toFixed(3).replace(".", ",")} kWh saat alat
                 aktif
               </span>
             </div>
           </div>
 
-          {/* Stat Card 4: Jam Paling Ramai */}
           <div className="bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-5 shadow-2xs flex flex-col justify-between h-full min-w-0">
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
@@ -1187,7 +1329,7 @@ export default function PantauPage() {
                 <span className="font-bold text-xl sm:text-[22px] leading-tight text-on-surface tracking-tight">
                   {peakHourWindow}
                 </span>
-                {peakHourWindow !== "-" && (
+                {peakHourWindow !== "-" && peakHourWindow !== "0 W (Mati)" && (
                   <span className="text-xs text-on-surface-variant font-semibold ml-1.5">
                     WIB
                   </span>
@@ -1199,9 +1341,13 @@ export default function PantauPage() {
                 mode_heat
               </span>
               <span className="text-xs font-medium truncate">
-                {peakPoint
-                  ? `Puncak ${peakPoint.watt} W terukur pada periode ini`
-                  : "Menunggu data beban aktif"}
+                {peakHourAvgWatt >= 5
+                  ? `Rata-rata ${formatWattID(peakHourAvgWatt)} di jam tersibuk`
+                  : peakHourAvgWatt > 0
+                    ? `Mode standby (${formatWattID(peakHourAvgWatt)}) di jam ini`
+                    : readings.length > 0
+                      ? "Tidak ada beban aktif tercatat"
+                      : "Belum ada riwayat pada periode ini"}
               </span>
             </div>
           </div>
