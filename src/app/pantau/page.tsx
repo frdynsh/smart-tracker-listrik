@@ -26,11 +26,11 @@ interface Device {
 }
 
 interface Reading {
-  id: string;
+  id?: string;
   device_id: string;
   ts: string;
-  v: number;
-  i: number;
+  v?: number;
+  i?: number;
   p: number;
   e_wh: number;
 }
@@ -124,6 +124,7 @@ export default function PantauPage() {
   const [selectedDevice, setSelectedDevice] = useState<string>("all");
   const [deviceDropdownOpen, setDeviceDropdownOpen] = useState<boolean>(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const fetchSeqRef = useRef<number>(0);
 
   const [range, setRange] = useState<"today" | "7d" | "30d">("today");
   const [unit, setUnit] = useState<"rupiah" | "kwh">("rupiah");
@@ -162,9 +163,13 @@ export default function PantauPage() {
   }, [range, selectedDevice]);
 
   const fetchPantauData = useCallback(async () => {
+    const currentSeq = ++fetchSeqRef.current;
+
     const {
       data: { user },
     } = await supabase.auth.getUser();
+
+    if (currentSeq !== fetchSeqRef.current) return;
 
     let userDevices: Device[] = [];
     if (user) {
@@ -181,6 +186,8 @@ export default function PantauPage() {
           .order("created_at", { ascending: true }),
       ]);
 
+      if (currentSeq !== fetchSeqRef.current) return;
+
       if (profile?.tarif_per_kwh) {
         setTarif(Number(profile.tarif_per_kwh));
       }
@@ -189,6 +196,7 @@ export default function PantauPage() {
     setDevices(userDevices);
 
     if (userDevices.length === 0) {
+      setSelectedDevice("all");
       setReadings([]);
       setHas30DayData(false);
       setLoading(false);
@@ -197,6 +205,15 @@ export default function PantauPage() {
 
     const devIds = userDevices.map((d) => d.id);
 
+    const effectiveSelectedDevice =
+      selectedDevice !== "all" && !devIds.includes(selectedDevice)
+        ? "all"
+        : selectedDevice;
+
+    if (effectiveSelectedDevice !== selectedDevice) {
+      setSelectedDevice("all");
+    }
+
     const twentyOneDaysAgo = new Date();
     twentyOneDaysAgo.setDate(twentyOneDaysAgo.getDate() - 21);
     const { count: oldCount } = await supabase
@@ -204,31 +221,44 @@ export default function PantauPage() {
       .select("*", { count: "exact", head: true })
       .in("device_id", devIds)
       .lt("ts", twentyOneDaysAgo.toISOString());
+
+    if (currentSeq !== fetchSeqRef.current) return;
     setHas30DayData((oldCount || 0) > 0);
 
     const startTimeIso = getRangeStartWIB(range);
-    const fetchLimit = range === "today" ? 5000 : 25000;
+    const fetchLimit =
+      range === "today" ? 10000 : range === "7d" ? 35000 : 100000;
 
-    let query = supabase
-      .from("readings")
-      .select("id, device_id, ts, v, i, p, e_wh")
-      .gte("ts", startTimeIso)
-      .order("ts", { ascending: false })
-      .limit(fetchLimit);
+    const baseQuery = showTable
+      ? supabase
+          .from("readings")
+          .select("id, device_id, ts, v, i, p, e_wh")
+          .gte("ts", startTimeIso)
+          .order("ts", { ascending: false })
+          .limit(fetchLimit)
+      : supabase
+          .from("readings")
+          .select("device_id, ts, p, e_wh")
+          .gte("ts", startTimeIso)
+          .order("ts", { ascending: false })
+          .limit(fetchLimit);
 
-    if (selectedDevice !== "all") {
-      query = query.eq("device_id", selectedDevice);
-    } else {
-      query = query.in("device_id", devIds);
-    }
+    const query =
+      effectiveSelectedDevice !== "all"
+        ? baseQuery.eq("device_id", effectiveSelectedDevice)
+        : baseQuery.in("device_id", devIds);
 
     const { data: reads } = await query;
+
+    if (currentSeq !== fetchSeqRef.current) return;
+
     const chronologicalReads = ((reads as Reading[]) || []).reverse();
     setReadings(chronologicalReads);
     setLoading(false);
-  }, [supabase, range, selectedDevice]);
+  }, [supabase, range, selectedDevice, showTable]);
 
   useEffect(() => {
+    setLoading(true);
     fetchPantauData();
     const timer = setInterval(fetchPantauData, 15000);
     return () => clearInterval(timer);
@@ -411,7 +441,6 @@ export default function PantauPage() {
       }
     });
 
-    // Hitung Jam Paling Ramai dari seluruh riwayat periode terpilih (termasuk daya standby > 0 W)
     let busiestHour = 0;
     let busiestHourWatt = 0;
 
@@ -1131,11 +1160,11 @@ export default function PantauPage() {
                       </td>
                     </tr>
                   ) : (
-                    paginatedReadings.map((r) => {
+                    paginatedReadings.map((r, rowIdx) => {
                       const dev = deviceMap.get(r.device_id);
                       return (
                         <tr
-                          key={r.id}
+                          key={r.id ?? `${r.device_id}-${r.ts}-${rowIdx}`}
                           className="hover:bg-surface-container-low/60 transition-colors"
                         >
                           <td className="px-4 sm:px-5 py-3 whitespace-nowrap text-on-surface">
@@ -1147,10 +1176,16 @@ export default function PantauPage() {
                             {dev?.nama || "Perangkat IoT"}
                           </td>
                           <td className="px-4 sm:px-5 py-3 text-on-surface-variant whitespace-nowrap">
-                            {Number(r.v).toFixed(1).replace(".", ",")} V
+                            {Number(r.v ?? 0)
+                              .toFixed(1)
+                              .replace(".", ",")}{" "}
+                            V
                           </td>
                           <td className="px-4 sm:px-5 py-3 text-on-surface-variant whitespace-nowrap">
-                            {Number(r.i).toFixed(2).replace(".", ",")} A
+                            {Number(r.i ?? 0)
+                              .toFixed(2)
+                              .replace(".", ",")}{" "}
+                            A
                           </td>
                           <td className="px-4 sm:px-5 py-3 font-bold text-primary-container whitespace-nowrap">
                             {Number(r.p).toFixed(1).replace(".", ",")} W
