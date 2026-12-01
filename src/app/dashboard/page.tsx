@@ -265,24 +265,64 @@ export default function DashboardPage() {
     return [...deviceStats].sort((a, b) => b.kwhToday - a.kwhToday)[0];
   }, [deviceStats]);
 
-  // Data Grafik Laju Pemakaian Hari Ini (Rp/jam vs kWh/jam)
+  // Data Grafik Laju Pemakaian Real-Time (per menit, menjumlahkan seluruh perangkat aktif)
   const chartData = useMemo(() => {
-    return readings.slice(-24).map((r) => {
-      const watt = Number(r.p);
-      const kwhPerHour = watt / 1000;
-      const rupiahPerHour = Math.round(kwhPerHour * tarif);
-      return {
-        waktu: new Date(r.ts).toLocaleTimeString("id-ID", {
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        nilai:
-          chartUnit === "rupiah"
-            ? rupiahPerHour
-            : Number(kwhPerHour.toFixed(3)),
-        watt: Math.round(watt),
-      };
+    if (readings.length === 0) return [];
+
+    const minuteBuckets = new Map<
+      string,
+      {
+        label: string;
+        sortKey: number;
+        perDevice: Map<string, { sum: number; count: number }>;
+      }
+    >();
+
+    readings.forEach((r) => {
+      const dateObj = new Date(r.ts);
+      const bucketKey = `${dateObj.getFullYear()}-${dateObj.getMonth()}-${dateObj.getDate()}-${dateObj.getHours()}-${dateObj.getMinutes()}`;
+      const label = dateObj.toLocaleTimeString("id-ID", {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+
+      let bucket = minuteBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = {
+          label,
+          sortKey: dateObj.getTime(),
+          perDevice: new Map(),
+        };
+        minuteBuckets.set(bucketKey, bucket);
+      }
+
+      const devAcc = bucket.perDevice.get(r.device_id) || { sum: 0, count: 0 };
+      devAcc.sum += Math.max(0, Number(r.p) || 0);
+      devAcc.count += 1;
+      bucket.perDevice.set(r.device_id, devAcc);
     });
+
+    return Array.from(minuteBuckets.values())
+      .sort((a, b) => a.sortKey - b.sortKey)
+      .slice(-24)
+      .map((b) => {
+        let totalWatt = 0;
+        b.perDevice.forEach((acc) => {
+          if (acc.count > 0) totalWatt += acc.sum / acc.count;
+        });
+
+        const kwhPerHour = totalWatt / 1000;
+        const rupiahPerHour = Math.round(kwhPerHour * tarif);
+
+        return {
+          waktu: b.label,
+          nilai:
+            chartUnit === "rupiah"
+              ? rupiahPerHour
+              : Number(kwhPerHour.toFixed(3)),
+          watt: Math.round(totalWatt),
+        };
+      });
   }, [readings, tarif, chartUnit]);
 
   const openTroubleshootDrawer = (dev?: Device) => {
@@ -666,7 +706,7 @@ export default function DashboardPage() {
                   </div>
                   <p className="text-xs sm:text-sm text-on-surface-variant mt-0.5">
                     {chartUnit === "rupiah"
-                      ? `Laju pengeluaran per jam untuk ${devices.length} alat terhubung`
+                      ? `Laju pengeluaran per jam real-time dari ${devices.length} alat terhubung`
                       : `Laju daya sesaat (1 kWh/jam = 1.000 W) dari ${devices.length} alat terhubung`}
                   </p>
                 </div>
