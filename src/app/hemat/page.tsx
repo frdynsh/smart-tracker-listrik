@@ -21,6 +21,10 @@ interface ReadingRow {
   e_wh: number;
 }
 
+const MIN_BIAYA_THRESHOLD = 5000;
+const DEFAULT_TARGET_RP = 48600;
+const POLL_INTERVAL_MS = 15_000;
+
 const DEFAULT_DEVICES: DeviceOption[] = [
   {
     id: "kipas",
@@ -44,6 +48,55 @@ const DEFAULT_DEVICES: DeviceOption[] = [
     icon: "coffee_maker",
   },
 ];
+
+function getStartOfMonthWIB(): string {
+  const now = new Date();
+  const wibOffsetMs = 7 * 60 * 60 * 1000;
+  const wibDate = new Date(now.getTime() + wibOffsetMs);
+  wibDate.setUTCDate(1);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - wibOffsetMs).toISOString();
+}
+
+function calculateSafeMonthKwh(devReads: ReadingRow[]): number {
+  if (devReads.length === 0) return 0;
+
+  if (devReads.length === 1) {
+    const watt = Math.max(0, Number(devReads[0].p) || 0);
+    return (watt * 15) / 3_600_000;
+  }
+
+  let totalWhFromCounter = 0;
+  let totalWhFromPower = 0;
+
+  for (let idx = 1; idx < devReads.length; idx++) {
+    const prev = devReads[idx - 1];
+    const curr = devReads[idx];
+
+    const prevWh = Number(prev.e_wh) || 0;
+    const currWh = Number(curr.e_wh) || 0;
+
+    if (currWh >= prevWh) {
+      totalWhFromCounter += currWh - prevWh;
+    } else {
+      totalWhFromCounter += currWh;
+    }
+
+    const dtHours = Math.max(
+      0,
+      (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+    );
+    const validHours = Math.min(dtHours, 15 / 60);
+    const avgWatt =
+      (Math.max(0, Number(prev.p) || 0) + Math.max(0, Number(curr.p) || 0)) / 2;
+    totalWhFromPower += avgWatt * validHours;
+  }
+
+  const effectiveWh =
+    totalWhFromCounter > 0 ? totalWhFromCounter : totalWhFromPower;
+
+  return effectiveWh / 1000;
+}
 
 function getDeviceIcon(nama: string, jenis?: string | null): string {
   const text = `${nama} ${jenis || ""}`.toLowerCase();
@@ -84,9 +137,11 @@ export default function HematPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [tarif, setTarif] = useState<number>(1444.7);
-  const [targetRp, setTargetRp] = useState<number>(48600);
+  const [targetRp, setTargetRp] = useState<number>(DEFAULT_TARGET_RP);
   const [editingTarget, setEditingTarget] = useState<boolean>(false);
-  const [targetInput, setTargetInput] = useState<string>("48600");
+  const [targetInput, setTargetInput] = useState<string>(
+    String(DEFAULT_TARGET_RP),
+  );
   const [savingTarget, setSavingTarget] = useState<boolean>(false);
 
   const [currentKwh, setCurrentKwh] = useState<number>(0);
@@ -95,9 +150,17 @@ export default function HematPage() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("kipas");
   const [dropdownOpen, setDropdownOpen] = useState<boolean>(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const editingTargetRef = useRef<boolean>(false);
+  const fetchSeqRef = useRef<number>(0);
 
   const [jamKurang, setJamKurang] = useState<number>(2);
   const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [lastUpdatedText, setLastUpdatedText] = useState<string>("");
+
+  useEffect(() => {
+    editingTargetRef.current = editingTarget;
+  }, [editingTarget]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -119,108 +182,144 @@ export default function HematPage() {
     };
   }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) {
-      setLoading(false);
-      return;
-    }
+  const loadData = useCallback(
+    async (silent = false) => {
+      const currentSeq = ++fetchSeqRef.current;
 
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    startOfMonth.setHours(0, 0, 0, 0);
+      if (!silent) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
+      }
 
-    const [{ data: profile }, { data: budgetRule }, { data: devsData }] =
-      await Promise.all([
-        supabase
-          .from("profiles")
-          .select("tarif_per_kwh")
-          .eq("id", user.id)
-          .single(),
-        supabase
-          .from("user_thresholds")
-          .select("ambang")
-          .eq("user_id", user.id)
-          .eq("tipe", "estimasi_biaya")
-          .single(),
-        supabase
-          .from("devices")
-          .select("id, nama, jenis_beban, lokasi, daya_nominal_w")
-          .eq("user_id", user.id)
-          .order("created_at", { ascending: true }),
-      ]);
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
 
-    if (profile?.tarif_per_kwh) {
-      setTarif(Number(profile.tarif_per_kwh));
-    }
-    if (budgetRule?.ambang) {
-      const val = Number(budgetRule.ambang);
-      setTargetRp(val);
-      setTargetInput(String(val));
-    }
+      if (currentSeq !== fetchSeqRef.current) return;
 
-    const devs = devsData || [];
+      if (!user) {
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
 
-    if (devs.length > 0) {
-      const devIds = devs.map((d) => d.id);
-      const { data: readsData } = await supabase
-        .from("readings")
-        .select("device_id, ts, p, e_wh")
-        .in("device_id", devIds)
-        .gte("ts", startOfMonth.toISOString())
-        .order("ts", { ascending: true })
-        .limit(5000);
+      const startOfMonthIso = getStartOfMonthWIB();
 
-      const reads = (readsData as ReadingRow[]) || [];
-      let totalMonthKwh = 0;
+      const [{ data: profile }, { data: budgetRule }, { data: devsData }] =
+        await Promise.all([
+          supabase
+            .from("profiles")
+            .select("tarif_per_kwh")
+            .eq("id", user.id)
+            .maybeSingle(),
+          supabase
+            .from("user_thresholds")
+            .select("ambang")
+            .eq("user_id", user.id)
+            .eq("tipe", "estimasi_biaya")
+            .maybeSingle(),
+          supabase
+            .from("devices")
+            .select("id, nama, jenis_beban, lokasi, daya_nominal_w")
+            .eq("user_id", user.id)
+            .order("created_at", { ascending: true }),
+        ]);
 
-      const mappedOptions: DeviceOption[] = devs.map((d) => {
-        const dReads = reads.filter((r) => r.device_id === d.id);
-        if (dReads.length > 1) {
-          totalMonthKwh +=
-            Math.max(
-              0,
-              Number(dReads[dReads.length - 1].e_wh) - Number(dReads[0].e_wh),
-            ) / 1000;
-        } else if (dReads.length === 1) {
-          totalMonthKwh += Math.max(0.001, Number(dReads[0].p) / 1000);
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      if (profile?.tarif_per_kwh) {
+        setTarif(Number(profile.tarif_per_kwh));
+      }
+      if (budgetRule?.ambang != null) {
+        const val = Math.max(
+          MIN_BIAYA_THRESHOLD,
+          Number(budgetRule.ambang) || DEFAULT_TARGET_RP,
+        );
+        setTargetRp(val);
+        if (!editingTargetRef.current) {
+          setTargetInput(String(val));
         }
+      }
 
-        const activeReads = dReads.filter((r) => Number(r.p) > 2);
-        const avgWatt =
-          activeReads.length > 0
-            ? Math.round(
-                activeReads.reduce((acc, r) => acc + Number(r.p), 0) /
-                  activeReads.length,
-              )
-            : d.daya_nominal_w && Number(d.daya_nominal_w) > 0
-              ? Math.round(Number(d.daya_nominal_w))
-              : getDefaultWatt(d.nama);
+      const devs = devsData || [];
 
-        return {
-          id: d.id,
-          nama: d.nama,
-          subLabel: d.lokasi || d.jenis_beban || "Colokan Pintar",
-          watt: avgWatt,
-          icon: getDeviceIcon(d.nama, d.jenis_beban),
-        };
-      });
+      if (devs.length > 0) {
+        const devIds = devs.map((d) => d.id);
+        const { data: readsData } = await supabase
+          .from("readings")
+          .select("device_id, ts, p, e_wh")
+          .in("device_id", devIds)
+          .gte("ts", startOfMonthIso)
+          .order("ts", { ascending: false })
+          .limit(25000);
 
-      setCurrentKwh(totalMonthKwh);
-      setDeviceOptions(mappedOptions);
-      setSelectedDeviceId((prev) =>
-        mappedOptions.some((o) => o.id === prev) ? prev : mappedOptions[0].id,
+        if (currentSeq !== fetchSeqRef.current) return;
+
+        const reads = ((readsData as ReadingRow[]) || []).reverse();
+        let totalMonthKwh = 0;
+
+        const readsByDevice = new Map<string, ReadingRow[]>();
+        reads.forEach((r) => {
+          const list = readsByDevice.get(r.device_id) || [];
+          list.push(r);
+          readsByDevice.set(r.device_id, list);
+        });
+
+        const mappedOptions: DeviceOption[] = devs.map((d) => {
+          const dReads = readsByDevice.get(d.id) || [];
+          totalMonthKwh += calculateSafeMonthKwh(dReads);
+
+          const activeReads = dReads.filter((r) => Number(r.p) > 2);
+          const avgWatt =
+            activeReads.length > 0
+              ? Math.round(
+                  activeReads.reduce((acc, r) => acc + Number(r.p), 0) /
+                    activeReads.length,
+                )
+              : d.daya_nominal_w && Number(d.daya_nominal_w) > 0
+                ? Math.round(Number(d.daya_nominal_w))
+                : getDefaultWatt(d.nama);
+
+          return {
+            id: d.id,
+            nama: d.nama,
+            subLabel: d.lokasi || d.jenis_beban || "Colokan Pintar",
+            watt: avgWatt,
+            icon: getDeviceIcon(d.nama, d.jenis_beban),
+          };
+        });
+
+        setCurrentKwh(totalMonthKwh);
+        setDeviceOptions(mappedOptions);
+        setSelectedDeviceId((prev) =>
+          mappedOptions.some((o) => o.id === prev) ? prev : mappedOptions[0].id,
+        );
+      } else {
+        setCurrentKwh(0);
+        setDeviceOptions([]);
+      }
+
+      setLastUpdatedText(
+        new Date().toLocaleTimeString("id-ID", {
+          timeZone: "Asia/Jakarta",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        }),
       );
-    }
-
-    setLoading(false);
-  }, [supabase]);
+      setLoading(false);
+      setRefreshing(false);
+    },
+    [supabase],
+  );
 
   useEffect(() => {
-    loadData();
+    loadData(false);
+    const interval = setInterval(() => {
+      loadData(true);
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
   }, [loadData]);
 
   const handleSaveTarget = async (e: React.FormEvent) => {
@@ -230,7 +329,10 @@ export default function HematPage() {
     } = await supabase.auth.getUser();
     if (!user) return;
 
-    const newTarget = Math.max(5000, Number(targetInput) || 48600);
+    const newTarget = Math.max(
+      MIN_BIAYA_THRESHOLD,
+      Number(targetInput) || DEFAULT_TARGET_RP,
+    );
     setSavingTarget(true);
 
     const { data: existing } = await supabase
@@ -238,7 +340,7 @@ export default function HematPage() {
       .select("id")
       .eq("user_id", user.id)
       .eq("tipe", "estimasi_biaya")
-      .single();
+      .maybeSingle();
 
     if (existing?.id) {
       await supabase
@@ -255,28 +357,45 @@ export default function HematPage() {
     }
 
     setTargetRp(newTarget);
+    setTargetInput(String(newTarget));
     setSavingTarget(false);
     setEditingTarget(false);
   };
 
-  // Kalkulasi status kuota & proyeksi bulan ini
-  const currentCostRp = Math.round(currentKwh * tarif);
+  // Kalkulasi status kuota & proyeksi bulan ini (WIB)
+  const rawCurrentCostRp = currentKwh * tarif;
+  const currentCostRp = Math.round(rawCurrentCostRp);
   const targetMaxKwh = tarif > 0 ? targetRp / tarif : 0;
-  const quotaPct =
-    targetRp > 0
-      ? Math.min(100, Math.round((currentCostRp / targetRp) * 100))
-      : 0;
+
+  const rawQuotaPct =
+    targetRp > 0 ? Math.min(100, (rawCurrentCostRp / targetRp) * 100) : 0;
+  const quotaPctRounded = Math.round(rawQuotaPct);
+  const quotaPctDisplay =
+    rawQuotaPct > 0 && rawQuotaPct < 1
+      ? rawQuotaPct.toFixed(1).replace(".", ",")
+      : String(quotaPctRounded);
+
   const remainingKwh = Math.max(0, targetMaxKwh - currentKwh);
   const remainingRp = Math.max(0, targetRp - currentCostRp);
 
-  const dayOfMonth = Math.max(1, new Date().getDate());
-  const projectedMonthRp = Math.round((currentCostRp / dayOfMonth) * 30);
+  const wibDayOfMonth = Math.max(
+    1,
+    new Date(Date.now() + 7 * 60 * 60 * 1000).getUTCDate(),
+  );
+  const projectedMonthRp = Math.round((rawCurrentCostRp / wibDayOfMonth) * 30);
   const projectedOverRp = projectedMonthRp - targetRp;
+
+  const formattedCurrentKwh =
+    currentKwh > 0 && currentKwh < 0.1
+      ? currentKwh.toFixed(3).replace(".", ",")
+      : currentKwh.toFixed(2).replace(".", ",");
 
   // Kalkulasi simulator kurangi jam nyala
   const selectedDevice = useMemo(() => {
     return (
-      deviceOptions.find((d) => d.id === selectedDeviceId) || deviceOptions[0]
+      deviceOptions.find((d) => d.id === selectedDeviceId) ||
+      deviceOptions[0] ||
+      DEFAULT_DEVICES[0]
     );
   }, [deviceOptions, selectedDeviceId]);
 
@@ -296,8 +415,16 @@ export default function HematPage() {
               </span>
               <span className="w-1.5 h-1.5 rounded-full bg-primary-container shrink-0" />
               <span className="text-xs text-on-surface-variant font-medium">
-                Siklus Berjalan
+                Siklus Berjalan (WIB)
               </span>
+              {lastUpdatedText && (
+                <>
+                  <span className="w-1.5 h-1.5 rounded-full bg-outline-variant shrink-0" />
+                  <span className="text-xs text-on-surface-variant">
+                    Update {lastUpdatedText} WIB
+                  </span>
+                </>
+              )}
             </div>
             <h1 className="font-extrabold text-2xl sm:text-3xl lg:text-[36px] text-on-surface tracking-tight leading-tight">
               Target &amp; Simulasi Penghematan
@@ -309,6 +436,21 @@ export default function HematPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => loadData(true)}
+              disabled={refreshing}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface-container-lowest border border-outline-variant/70 hover:bg-surface-container text-on-surface text-xs sm:text-sm font-semibold shadow-2xs transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+            >
+              <span
+                className={`material-symbols-outlined text-[18px] text-primary-container shrink-0 ${
+                  refreshing ? "animate-spin" : ""
+                }`}
+              >
+                sync
+              </span>
+              <span>{refreshing ? "Memperbarui..." : "Perbarui Data"}</span>
+            </button>
             <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-surface-container-lowest border border-outline-variant/70 shadow-2xs">
               <span className="material-symbols-outlined text-[18px] text-primary-container shrink-0">
                 devices
@@ -342,7 +484,8 @@ export default function HematPage() {
                   Target Hemat Bulan Ini
                 </h2>
                 <span className="text-xs sm:text-sm text-on-surface-variant">
-                  Periode aktif: Siklus tagihan berjalan
+                  Periode aktif: Siklus tagihan berjalan (min. Rp{" "}
+                  {MIN_BIAYA_THRESHOLD.toLocaleString("id-ID")})
                 </span>
               </div>
             </div>
@@ -350,7 +493,10 @@ export default function HematPage() {
             {!editingTarget ? (
               <button
                 type="button"
-                onClick={() => setEditingTarget(true)}
+                onClick={() => {
+                  setTargetInput(String(targetRp));
+                  setEditingTarget(true);
+                }}
                 className="w-full sm:w-auto min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-surface-container-lowest border border-outline-variant/80 text-on-surface text-xs sm:text-sm font-semibold shadow-2xs hover:bg-surface-container transition-colors cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <span className="material-symbols-outlined text-[18px]">
@@ -369,7 +515,7 @@ export default function HematPage() {
                   </span>
                   <input
                     type="number"
-                    min="5000"
+                    min={MIN_BIAYA_THRESHOLD}
                     step="500"
                     value={targetInput}
                     onChange={(e) => setTargetInput(e.target.value)}
@@ -386,7 +532,10 @@ export default function HematPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setEditingTarget(false)}
+                    onClick={() => {
+                      setTargetInput(String(targetRp));
+                      setEditingTarget(false);
+                    }}
                     className="flex-1 sm:flex-initial min-h-[40px] px-3 py-2 rounded-xl bg-surface-container text-on-surface-variant text-xs sm:text-sm font-semibold cursor-pointer"
                   >
                     Batal
@@ -396,7 +545,6 @@ export default function HematPage() {
             )}
           </div>
 
-          {/* Info Banner Batas Target */}
           <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 sm:p-4 rounded-xl bg-surface-container-low">
             <div className="flex flex-wrap items-center gap-2.5 min-w-0">
               <span className="px-2.5 py-1 rounded bg-primary-fixed text-primary text-xs font-bold tracking-wide shrink-0 whitespace-nowrap">
@@ -416,7 +564,6 @@ export default function HematPage() {
             </div>
           </div>
 
-          {/* 3 Metric Cards */}
           {loading ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5">
               {[1, 2, 3].map((n) => (
@@ -439,9 +586,7 @@ export default function HematPage() {
                   <span className="material-symbols-outlined text-[16px] text-primary-container shrink-0">
                     bolt
                   </span>
-                  <span>
-                    {currentKwh.toFixed(2).replace(".", ",")} kWh terukur
-                  </span>
+                  <span>{formattedCurrentKwh} kWh terukur</span>
                 </div>
               </div>
 
@@ -472,7 +617,7 @@ export default function HematPage() {
                   </span>
                 </div>
                 <div className="text-2xl sm:text-[28px] lg:text-[32px] font-extrabold text-primary-container mt-1">
-                  {quotaPct}%
+                  {quotaPctDisplay}%
                 </div>
                 <div className="text-xs sm:text-sm text-on-surface-variant mt-2">
                   Sisa {remainingKwh.toFixed(2).replace(".", ",")} kWh / Rp{" "}
@@ -482,19 +627,20 @@ export default function HematPage() {
             </div>
           )}
 
-          {/* Quota Progress Bar */}
           <div className="flex flex-col gap-2.5 pt-1">
             <div className="relative w-full h-4 sm:h-5 rounded-full bg-surface-container-high overflow-hidden shadow-inner">
               <div
                 className="absolute left-0 top-0 bottom-0 bg-primary-container rounded-full transition-all duration-500 ease-out"
-                style={{ width: `${quotaPct}%` }}
+                style={{
+                  width: `${rawQuotaPct > 0 ? Math.max(2, quotaPctRounded) : 0}%`,
+                }}
               />
             </div>
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-1.5 text-on-surface-variant text-xs font-medium">
               <span>0 kWh (Rp 0)</span>
               <span className="px-2.5 py-1 rounded-md bg-primary-fixed text-primary font-bold">
-                Posisi Realisasi: {currentKwh.toFixed(2).replace(".", ",")} kWh
-                ({quotaPct}%) — Rp {currentCostRp.toLocaleString("id-ID")}
+                Posisi Realisasi: {formattedCurrentKwh} kWh ({quotaPctDisplay}%)
+                — Rp {currentCostRp.toLocaleString("id-ID")}
               </span>
               <span>
                 Batas Target: {targetMaxKwh.toFixed(1).replace(".", ",")} kWh
@@ -503,7 +649,6 @@ export default function HematPage() {
             </div>
           </div>
 
-          {/* Projection Alert Callout */}
           <div className="flex items-start gap-3 p-4 rounded-xl bg-[#fef3c7] border border-[#fde68a] shadow-2xs">
             <span className="material-symbols-outlined text-[22px] text-secondary mt-0.5 shrink-0">
               {projectedOverRp > 0 ? "report_problem" : "check_circle"}
@@ -555,10 +700,11 @@ export default function HematPage() {
               </div>
             </div>
 
-            {/* Responsive Custom Device Dropdown */}
             <div ref={dropdownRef} className="flex flex-col gap-2 relative">
               <label className="text-xs sm:text-sm text-on-surface font-semibold">
-                Pilih Perangkat Terhubung
+                {deviceOptions.length > 0
+                  ? "Pilih Perangkat Terhubung"
+                  : "Perangkat Simulasi (Belum Ada Alat IoT Terpasang)"}
               </label>
               <button
                 type="button"
@@ -585,7 +731,7 @@ export default function HematPage() {
                 </span>
               </button>
 
-              {dropdownOpen && (
+              {dropdownOpen && deviceOptions.length > 0 && (
                 <ul
                   role="listbox"
                   className="absolute left-0 right-0 top-full mt-1.5 max-h-60 overflow-y-auto rounded-xl bg-surface-container-lowest border border-outline-variant/80 shadow-lg py-1.5 z-30"
@@ -627,7 +773,6 @@ export default function HematPage() {
               )}
             </div>
 
-            {/* Interactive Slider Box */}
             <div className="flex flex-col p-4 sm:p-5 rounded-xl bg-surface-container-low gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs sm:text-sm text-on-surface font-semibold">
@@ -681,7 +826,6 @@ export default function HematPage() {
               </div>
             </div>
 
-            {/* Result Output Box */}
             <div className="flex flex-col p-5 sm:p-6 rounded-2xl bg-primary-fixed shadow-2xs gap-4">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs sm:text-sm text-primary font-semibold tracking-wide">
@@ -734,7 +878,6 @@ export default function HematPage() {
             </div>
 
             <div className="flex flex-col gap-3.5">
-              {/* Step 1 */}
               <div className="flex items-start gap-3.5 sm:gap-4 p-4 rounded-xl bg-surface-container shadow-2xs">
                 <div className="w-10 h-10 rounded-xl bg-primary-container flex items-center justify-center text-on-primary shrink-0 shadow-2xs">
                   <span className="material-symbols-outlined text-[20px]">
@@ -753,7 +896,6 @@ export default function HematPage() {
                 </div>
               </div>
 
-              {/* Step 2 */}
               <div className="flex items-start gap-3.5 sm:gap-4 p-4 rounded-xl bg-surface-container shadow-2xs">
                 <div className="w-10 h-10 rounded-xl bg-primary-container flex items-center justify-center text-on-primary shrink-0 shadow-2xs">
                   <span className="material-symbols-outlined text-[20px]">
@@ -771,7 +913,6 @@ export default function HematPage() {
                 </div>
               </div>
 
-              {/* Step 3 */}
               <div className="flex items-start gap-3.5 sm:gap-4 p-4 rounded-xl bg-surface-container shadow-2xs">
                 <div className="w-10 h-10 rounded-xl bg-primary-container flex items-center justify-center text-on-primary shrink-0 shadow-2xs">
                   <span className="material-symbols-outlined text-[20px]">
@@ -791,7 +932,6 @@ export default function HematPage() {
               </div>
             </div>
 
-            {/* Banner Status Daya Rumah */}
             <div className="p-4 rounded-xl bg-gradient-to-r from-primary-container to-primary text-on-primary flex items-center justify-between gap-3 shadow-2xs">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="material-symbols-outlined text-[20px] shrink-0">

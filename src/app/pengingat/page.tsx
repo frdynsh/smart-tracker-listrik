@@ -37,6 +37,9 @@ interface DeviceSummary {
 
 const OFFLINE_THRESHOLD_MS = 120_000;
 const ITEMS_PER_PAGE = 5;
+const MIN_BIAYA_THRESHOLD = 5000;
+const DEFAULT_DURASI_JAM = 8;
+const DEFAULT_BATAS_RP = 50000;
 
 function formatRelativeTime(isoDate: string): string {
   const diffMs = Date.now() - new Date(isoDate).getTime();
@@ -61,9 +64,11 @@ export default function PengingatPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [currentPage, setCurrentPage] = useState<number>(1);
 
-  // State pengaturan ambang batas
-  const [durasiJam, setDurasiJam] = useState<string>("8");
-  const [batasRp, setBatasRp] = useState<string>("50000");
+  // State pengaturan ambang batas (selaras dengan /hemat)
+  const [durasiJam, setDurasiJam] = useState<string>(
+    String(DEFAULT_DURASI_JAM),
+  );
+  const [batasRp, setBatasRp] = useState<string>(String(DEFAULT_BATAS_RP));
   const [durasiAktif, setDurasiAktif] = useState<boolean>(true);
   const [biayaAktif, setBiayaAktif] = useState<boolean>(true);
 
@@ -110,33 +115,51 @@ export default function PengingatPage() {
         setDurasiAktif(r.aktif);
       }
       if (r.tipe === "estimasi_biaya") {
-        setBatasRp(String(r.ambang));
+        setBatasRp(
+          String(
+            Math.max(MIN_BIAYA_THRESHOLD, Number(r.ambang) || DEFAULT_BATAS_RP),
+          ),
+        );
         setBiayaAktif(r.aktif);
       }
     });
 
+    const rawDevs = devsData || [];
     const now = Date.now();
-    const enrichedDevices: DeviceSummary[] = await Promise.all(
-      (devsData || []).map(async (dev) => {
-        const { data: latestRead } = await supabase
-          .from("readings")
-          .select("p")
-          .eq("device_id", dev.id)
-          .order("ts", { ascending: false })
-          .limit(1)
-          .single();
 
-        const isOnline =
-          !!dev.last_seen_at &&
-          now - new Date(dev.last_seen_at).getTime() <= OFFLINE_THRESHOLD_MS;
+    if (rawDevs.length === 0) {
+      setDevices([]);
+      setLoading(false);
+      return;
+    }
 
-        return {
-          ...dev,
-          latestWatt: isOnline && latestRead ? Number(latestRead.p) : 0,
-          isOnline,
-        };
-      }),
-    );
+    // Ambil pembacaan terbaru lintas perangkat dalam satu query
+    const devIds = rawDevs.map((d) => d.id);
+    const { data: recentReads } = await supabase
+      .from("readings")
+      .select("device_id, p, ts")
+      .in("device_id", devIds)
+      .order("ts", { ascending: false })
+      .limit(Math.max(20, rawDevs.length * 10));
+
+    const latestWattByDevice = new Map<string, number>();
+    (recentReads || []).forEach((row) => {
+      if (!latestWattByDevice.has(row.device_id)) {
+        latestWattByDevice.set(row.device_id, Number(row.p) || 0);
+      }
+    });
+
+    const enrichedDevices: DeviceSummary[] = rawDevs.map((dev) => {
+      const isOnline =
+        !!dev.last_seen_at &&
+        now - new Date(dev.last_seen_at).getTime() <= OFFLINE_THRESHOLD_MS;
+
+      return {
+        ...dev,
+        latestWatt: isOnline ? (latestWattByDevice.get(dev.id) ?? 0) : 0,
+        isOnline,
+      };
+    });
 
     setDevices(enrichedDevices);
     setLoading(false);
@@ -170,7 +193,6 @@ export default function PengingatPage() {
     } = await supabase.auth.getUser();
     if (!user) return;
 
-    // Optimistic UI update
     setNotifs((prev) => prev.map((item) => ({ ...item, dibaca: true })));
 
     const { error } = await supabase
@@ -209,8 +231,16 @@ export default function PengingatPage() {
     if (!user) return;
 
     setSaving(true);
-    const parsedDurasi = Math.max(0.05, Number(durasiJam) || 8);
-    const parsedBiaya = Math.max(1000, Number(batasRp) || 50000);
+    const parsedDurasi = Math.max(
+      0.05,
+      Number(durasiJam) || DEFAULT_DURASI_JAM,
+    );
+    const parsedBiaya = Math.max(
+      MIN_BIAYA_THRESHOLD,
+      Number(batasRp) || DEFAULT_BATAS_RP,
+    );
+
+    setBatasRp(String(parsedBiaya));
 
     const { data: existingRules } = await supabase
       .from("user_thresholds")
@@ -261,8 +291,8 @@ export default function PengingatPage() {
   };
 
   const handleResetDefault = () => {
-    setDurasiJam("8");
-    setBatasRp("50000");
+    setDurasiJam(String(DEFAULT_DURASI_JAM));
+    setBatasRp(String(DEFAULT_BATAS_RP));
     setDurasiAktif(true);
     setBiayaAktif(true);
     showToast(
@@ -322,7 +352,6 @@ export default function PengingatPage() {
               atau target biaya bulanan
             </p>
 
-            {/* Notification Feed List (Max 5 per page) */}
             {loading ? (
               <div className="space-y-3">
                 {[1, 2].map((i) => (
@@ -369,7 +398,6 @@ export default function PengingatPage() {
                             : "border-outline-variant/70 opacity-90 hover:opacity-100"
                         }`}
                       >
-                        {/* Left accent strip for unread items */}
                         {isUnread && (
                           <div className="absolute left-0 top-3.5 bottom-3.5 w-1.5 bg-tertiary-fixed-dim rounded-r-md" />
                         )}
@@ -454,7 +482,6 @@ export default function PengingatPage() {
                   })}
                 </div>
 
-                {/* Pagination Controls */}
                 {totalPages > 1 && (
                   <div className="flex flex-wrap items-center justify-between gap-3 bg-surface-container-lowest border border-outline-variant/70 rounded-xl px-3.5 sm:px-4 py-2.5 shadow-2xs">
                     <span className="text-xs text-on-surface-variant font-medium">
@@ -534,7 +561,6 @@ export default function PengingatPage() {
               </>
             )}
 
-            {/* Summary Banner Below Alerts */}
             <div className="bg-surface-container border border-outline-variant/60 rounded-xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 mt-1">
               <div className="flex items-start sm:items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-lg bg-surface-container-highest flex items-center justify-center shrink-0 text-primary-container">
@@ -570,7 +596,6 @@ export default function PengingatPage() {
               </p>
             </div>
 
-            {/* Main Configuration Form */}
             <form
               onSubmit={handleSaveRules}
               className="bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-6 shadow-2xs flex flex-col gap-4 sm:gap-5"
@@ -595,7 +620,6 @@ export default function PengingatPage() {
                     </p>
                   </div>
 
-                  {/* Custom Toggle Switch */}
                   <button
                     type="button"
                     role="switch"
@@ -616,7 +640,6 @@ export default function PengingatPage() {
                   </button>
                 </div>
 
-                {/* Numeric Input Row */}
                 <div className="mt-1 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                   <div className="relative flex-1 bg-surface-container-lowest border border-outline-variant/70 rounded-lg px-3.5 py-2 flex items-center justify-between min-w-0">
                     <input
@@ -647,7 +670,6 @@ export default function PengingatPage() {
                   </button>
                 </div>
 
-                {/* Helper Note */}
                 <div className="flex items-start gap-2 bg-surface-container rounded-lg p-2.5">
                   <span className="material-symbols-outlined text-primary-container text-[17px] shrink-0 mt-0.5">
                     info
@@ -676,11 +698,11 @@ export default function PengingatPage() {
                     </div>
                     <p className="text-xs text-on-surface-variant mt-1 leading-relaxed">
                       Kirim peringatan jika estimasi biaya akhir bulan melewati
-                      angka ini
+                      angka ini (minimal Rp{" "}
+                      {MIN_BIAYA_THRESHOLD.toLocaleString("id-ID")})
                     </p>
                   </div>
 
-                  {/* Custom Toggle Switch */}
                   <button
                     type="button"
                     role="switch"
@@ -699,7 +721,6 @@ export default function PengingatPage() {
                   </button>
                 </div>
 
-                {/* Currency Input Row */}
                 <div className="mt-1">
                   <div className="relative bg-surface-container-lowest border border-outline-variant/70 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 min-w-0">
                     <span className="text-base sm:text-lg font-extrabold text-on-surface-variant shrink-0">
@@ -709,7 +730,7 @@ export default function PengingatPage() {
                       id="budgetInput"
                       type="number"
                       step="1000"
-                      min="1000"
+                      min={MIN_BIAYA_THRESHOLD}
                       value={batasRp}
                       onChange={(e) => setBatasRp(e.target.value)}
                       className="w-full min-w-0 bg-transparent text-xl sm:text-2xl text-on-surface font-extrabold focus:outline-none tracking-tight"
@@ -720,7 +741,6 @@ export default function PengingatPage() {
                   </div>
                 </div>
 
-                {/* Recommendation Helper */}
                 <div className="flex items-start gap-2 bg-surface-container rounded-lg p-2.5">
                   <span className="material-symbols-outlined text-secondary text-[17px] shrink-0 mt-0.5">
                     recommend
@@ -736,7 +756,6 @@ export default function PengingatPage() {
                 </div>
               </div>
 
-              {/* Realtime Info Notice Box */}
               <div className="flex items-start gap-3 bg-surface-container-high rounded-xl p-3.5">
                 <div className="w-8 h-8 rounded-lg bg-surface-container-lowest flex items-center justify-center shrink-0 text-primary-container">
                   <span className="material-symbols-outlined text-[18px]">
@@ -749,7 +768,6 @@ export default function PengingatPage() {
                 </p>
               </div>
 
-              {/* Form Submit & Reset Actions */}
               <div className="flex flex-col gap-2.5 pt-1">
                 <button
                   type="submit"
