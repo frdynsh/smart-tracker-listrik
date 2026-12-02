@@ -15,7 +15,7 @@ interface DeviceRow {
 }
 
 interface ReadingRow {
-  id: string;
+  id?: string;
   device_id: string;
   ts: string;
   p: number;
@@ -32,6 +32,8 @@ const FULL_DAY_NAMES = [
   "Jumat",
   "Sabtu",
 ];
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+const POLL_INTERVAL_MS = 15_000;
 
 function getDeviceIcon(nama: string, jenis?: string | null): string {
   const text = `${nama} ${jenis || ""}`.toLowerCase();
@@ -58,13 +60,81 @@ function getDeviceIcon(nama: string, jenis?: string | null): string {
   return "bolt";
 }
 
-function getMondayStart(date: Date): Date {
-  const d = new Date(date);
-  const day = d.getDay();
+function getMondayStartWIBMs(nowMs = Date.now()): number {
+  const wib = new Date(nowMs + WIB_OFFSET_MS);
+  const day = wib.getUTCDay();
   const diff = day === 0 ? -6 : 1 - day;
-  d.setDate(d.getDate() + diff);
-  d.setHours(0, 0, 0, 0);
-  return d;
+  wib.setUTCDate(wib.getUTCDate() + diff);
+  wib.setUTCHours(0, 0, 0, 0);
+  return wib.getTime() - WIB_OFFSET_MS;
+}
+
+function calculateSafeEnergyKwh(devReads: ReadingRow[]): number {
+  if (devReads.length === 0) return 0;
+
+  if (devReads.length === 1) {
+    const watt = Math.max(0, Number(devReads[0].p) || 0);
+    return (watt * 15) / 3_600_000;
+  }
+
+  let totalWhFromCounter = 0;
+  let totalWhFromPower = 0;
+
+  for (let idx = 1; idx < devReads.length; idx++) {
+    const prev = devReads[idx - 1];
+    const curr = devReads[idx];
+
+    const prevWh = Number(prev.e_wh) || 0;
+    const currWh = Number(curr.e_wh) || 0;
+
+    if (currWh >= prevWh) {
+      totalWhFromCounter += currWh - prevWh;
+    } else {
+      totalWhFromCounter += currWh;
+    }
+
+    const dtHours = Math.max(
+      0,
+      (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+    );
+    const validHours = Math.min(dtHours, 15 / 60);
+    const avgWatt =
+      (Math.max(0, Number(prev.p) || 0) + Math.max(0, Number(curr.p) || 0)) / 2;
+    totalWhFromPower += avgWatt * validHours;
+  }
+
+  const effectiveWh =
+    totalWhFromCounter > 0 ? totalWhFromCounter : totalWhFromPower;
+
+  return effectiveWh / 1000;
+}
+
+function calculateDeviceActiveHours(
+  devList: ReadingRow[],
+  maxHoursCap: number,
+): number {
+  if (devList.length === 0) return 0;
+  if (devList.length === 1) {
+    return Number(devList[0].p) > 2 ? 0.25 : 0;
+  }
+
+  let activeHours = 0;
+  for (let idx = 1; idx < devList.length; idx++) {
+    const prev = devList[idx - 1];
+    const curr = devList[idx];
+    const prevActive = Number(prev.p) > 2;
+    const currActive = Number(curr.p) > 2;
+
+    if (prevActive || currActive) {
+      const dtHours = Math.max(
+        0,
+        (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+      );
+      activeHours += Math.min(dtHours, 15 / 60);
+    }
+  }
+
+  return Math.min(maxHoursCap, activeHours);
 }
 
 export default function BandingkanPage() {
@@ -75,10 +145,17 @@ export default function BandingkanPage() {
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const [dropdownOpen, setDropdownOpen] = useState<boolean>(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const fetchSeqRef = useRef<number>(0);
 
   const [readings, setReadings] = useState<ReadingRow[]>([]);
   const [tarif, setTarif] = useState<number>(1444.7);
   const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [evalTimestamp, setEvalTimestamp] = useState<number>(() => Date.now());
+  const [hoveredBar, setHoveredBar] = useState<{
+    day: string;
+    type: "last" | "this";
+  } | null>(null);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -100,65 +177,96 @@ export default function BandingkanPage() {
     };
   }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) {
+  const loadData = useCallback(
+    async (silent = false) => {
+      const currentSeq = ++fetchSeqRef.current;
+
+      if (!silent) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
+      }
+
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      if (!user) {
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+
+      const nowMs = Date.now();
+      const thisMondayMs = getMondayStartWIBMs(nowMs);
+      const lastMondayIso = new Date(
+        thisMondayMs - 7 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+
+      const [{ data: profile }, { data: devsData }] = await Promise.all([
+        supabase
+          .from("profiles")
+          .select("tarif_per_kwh")
+          .eq("id", user.id)
+          .maybeSingle(),
+        supabase
+          .from("devices")
+          .select("id, nama, jenis_beban, lokasi, last_seen_at")
+          .eq("user_id", user.id)
+          .order("created_at", { ascending: true }),
+      ]);
+
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      if (profile?.tarif_per_kwh) {
+        setTarif(Number(profile.tarif_per_kwh));
+      }
+
+      const devList = (devsData as DeviceRow[]) || [];
+      setDevices(devList);
+
+      if (devList.length > 0) {
+        setSelectedDeviceId((prev) =>
+          devList.some((d) => d.id === prev) ? prev : devList[0].id,
+        );
+
+        const { data: readsData } = await supabase
+          .from("readings")
+          .select("id, device_id, ts, p, e_wh")
+          .in(
+            "device_id",
+            devList.map((d) => d.id),
+          )
+          .gte("ts", lastMondayIso)
+          .order("ts", { ascending: false })
+          .limit(25000);
+
+        if (currentSeq !== fetchSeqRef.current) return;
+
+        const chronologicalReads = (
+          (readsData as ReadingRow[]) || []
+        ).reverse();
+        setReadings(chronologicalReads);
+      } else {
+        setSelectedDeviceId("");
+        setReadings([]);
+      }
+
+      setEvalTimestamp(Date.now());
       setLoading(false);
-      return;
-    }
-
-    const thisMonday = getMondayStart(new Date());
-    const lastMonday = new Date(thisMonday);
-    lastMonday.setDate(thisMonday.getDate() - 7);
-
-    const [{ data: profile }, { data: devsData }] = await Promise.all([
-      supabase
-        .from("profiles")
-        .select("tarif_per_kwh")
-        .eq("id", user.id)
-        .single(),
-      supabase
-        .from("devices")
-        .select("id, nama, jenis_beban, lokasi, last_seen_at")
-        .eq("user_id", user.id)
-        .order("created_at", { ascending: true }),
-    ]);
-
-    if (profile?.tarif_per_kwh) {
-      setTarif(Number(profile.tarif_per_kwh));
-    }
-
-    const devList = (devsData as DeviceRow[]) || [];
-    setDevices(devList);
-    if (devList.length > 0 && !selectedDeviceId) {
-      setSelectedDeviceId(devList[0].id);
-    }
-
-    if (devList.length > 0) {
-      const { data: readsData } = await supabase
-        .from("readings")
-        .select("id, device_id, ts, p, e_wh")
-        .in(
-          "device_id",
-          devList.map((d) => d.id),
-        )
-        .gte("ts", lastMonday.toISOString())
-        .order("ts", { ascending: true })
-        .limit(4000);
-
-      setReadings((readsData as ReadingRow[]) || []);
-    } else {
-      setReadings([]);
-    }
-
-    setLoading(false);
-  }, [supabase, selectedDeviceId]);
+      setRefreshing(false);
+    },
+    [supabase],
+  );
 
   useEffect(() => {
-    loadData();
+    loadData(false);
+    const interval = setInterval(() => {
+      loadData(true);
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
   }, [loadData]);
 
   const activeDevice = useMemo(() => {
@@ -166,7 +274,6 @@ export default function BandingkanPage() {
     return devices.find((d) => d.id === selectedDeviceId) || devices[0];
   }, [devices, selectedDeviceId]);
 
-  // Kalkulasi perbandingan Minggu Ini vs Minggu Lalu untuk perangkat aktif + ringkasan semua alat
   const {
     dailyBars,
     maxBarRp,
@@ -176,15 +283,22 @@ export default function BandingkanPage() {
     diffStats,
     allDevicesComparison,
   } = useMemo(() => {
-    const thisMonday = getMondayStart(new Date());
-    const lastMonday = new Date(thisMonday);
-    lastMonday.setDate(thisMonday.getDate() - 7);
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const WEEK_MS = 7 * DAY_MS;
+    const thisMondayMs = getMondayStartWIBMs(evalTimestamp);
+    const lastMondayMs = thisMondayMs - WEEK_MS;
+    const nextMondayMs = thisMondayMs + WEEK_MS;
 
-    const computePeriodMetrics = (devId: string, start: Date, end: Date) => {
+    const computePeriodMetrics = (
+      devId: string,
+      startMs: number,
+      endMs: number,
+      maxHoursCap: number,
+    ) => {
       const list = readings.filter((r) => {
         if (r.device_id !== devId) return false;
         const t = new Date(r.ts).getTime();
-        return t >= start.getTime() && t < end.getTime();
+        return t >= startMs && t < endMs;
       });
 
       if (list.length === 0) {
@@ -193,34 +307,30 @@ export default function BandingkanPage() {
           costRp: 0,
           totalHours: 0,
           avgHoursPerDay: 0,
+          avgActiveWatt: 50,
           mostFrequentHour: "-",
         };
       }
 
-      const deltaWh =
-        list.length > 1
-          ? Math.max(
-              0,
-              Number(list[list.length - 1].e_wh) - Number(list[0].e_wh),
-            )
-          : Number(list[0].p) * 0.25;
-      const kwh = deltaWh / 1000;
+      const kwh = calculateSafeEnergyKwh(list);
       const costRp = Math.round(kwh * tarif);
 
+      const exactHours = calculateDeviceActiveHours(list, maxHoursCap);
+      const totalHours = Number(exactHours.toFixed(1));
+
       const activeReadings = list.filter((r) => Number(r.p) > 2);
-      const avgWatt =
+      const avgActiveWatt =
         activeReadings.length > 0
           ? activeReadings.reduce((acc, r) => acc + Number(r.p), 0) /
             activeReadings.length
           : 50;
-      const totalHours =
-        avgWatt > 0 ? Math.min(168, Math.round(deltaWh / avgWatt)) : 0;
 
-      // Cari jam yang paling sering muncul saat alat menyala
       const hourFreq = new Map<number, number>();
       activeReadings.forEach((r) => {
-        const h = new Date(r.ts).getHours();
-        hourFreq.set(h, (hourFreq.get(h) || 0) + 1);
+        const wibHour = new Date(
+          new Date(r.ts).getTime() + WIB_OFFSET_MS,
+        ).getUTCHours();
+        hourFreq.set(wibHour, (hourFreq.get(wibHour) || 0) + 1);
       });
       let topHour = -1;
       let topCount = 0;
@@ -235,45 +345,41 @@ export default function BandingkanPage() {
         kwh,
         costRp,
         totalHours,
-        avgHoursPerDay: Number((totalHours / 7).toFixed(1)),
+        avgHoursPerDay: Number((exactHours / 7).toFixed(1)),
+        avgActiveWatt,
         mostFrequentHour:
           topHour >= 0 ? `${String(topHour).padStart(2, "0")}.00 WIB` : "-",
       };
     };
 
     const devId = activeDevice?.id || "";
-    const nextMonday = new Date(thisMonday);
-    nextMonday.setDate(thisMonday.getDate() + 7);
 
-    // 7 hari (Senin - Minggu)
     const bars = Array.from({ length: 7 }, (_, i) => {
-      const thisDayStart = new Date(thisMonday);
-      thisDayStart.setDate(thisMonday.getDate() + i);
-      const thisDayEnd = new Date(thisDayStart);
-      thisDayEnd.setDate(thisDayStart.getDate() + 1);
+      const thisDayStartMs = thisMondayMs + i * DAY_MS;
+      const thisDayEndMs = thisDayStartMs + DAY_MS;
 
-      const lastDayStart = new Date(lastMonday);
-      lastDayStart.setDate(lastMonday.getDate() + i);
-      const lastDayEnd = new Date(lastDayStart);
-      lastDayEnd.setDate(lastDayStart.getDate() + 1);
+      const lastDayStartMs = lastMondayMs + i * DAY_MS;
+      const lastDayEndMs = lastDayStartMs + DAY_MS;
 
-      const dayIdx = thisDayStart.getDay();
+      const dayIdx = new Date(thisDayStartMs + WIB_OFFSET_MS).getUTCDay();
       const thisDay = devId
-        ? computePeriodMetrics(devId, thisDayStart, thisDayEnd)
+        ? computePeriodMetrics(devId, thisDayStartMs, thisDayEndMs, 24)
         : {
             kwh: 0,
             costRp: 0,
             totalHours: 0,
             avgHoursPerDay: 0,
+            avgActiveWatt: 50,
             mostFrequentHour: "-",
           };
       const lastDay = devId
-        ? computePeriodMetrics(devId, lastDayStart, lastDayEnd)
+        ? computePeriodMetrics(devId, lastDayStartMs, lastDayEndMs, 24)
         : {
             kwh: 0,
             costRp: 0,
             totalHours: 0,
             avgHoursPerDay: 0,
+            avgActiveWatt: 50,
             mostFrequentHour: "-",
           };
 
@@ -312,21 +418,23 @@ export default function BandingkanPage() {
     }
 
     const thisW = devId
-      ? computePeriodMetrics(devId, thisMonday, nextMonday)
+      ? computePeriodMetrics(devId, thisMondayMs, nextMondayMs, 168)
       : {
           kwh: 0,
           costRp: 0,
           totalHours: 0,
           avgHoursPerDay: 0,
+          avgActiveWatt: 50,
           mostFrequentHour: "-",
         };
     const lastW = devId
-      ? computePeriodMetrics(devId, lastMonday, thisMonday)
+      ? computePeriodMetrics(devId, lastMondayMs, thisMondayMs, 168)
       : {
           kwh: 0,
           costRp: 0,
           totalHours: 0,
           avgHoursPerDay: 0,
+          avgActiveWatt: 50,
           mostFrequentHour: "-",
         };
 
@@ -338,20 +446,25 @@ export default function BandingkanPage() {
           ? 100
           : 0;
     const kwhDiff = Number((thisW.kwh - lastW.kwh).toFixed(2));
-    const hoursDiff = thisW.totalHours - lastW.totalHours;
+    const hoursDiff = Number((thisW.totalHours - lastW.totalHours).toFixed(1));
     const avgDailyDiff = Number(
       (thisW.avgHoursPerDay - lastW.avgHoursPerDay).toFixed(1),
     );
-    const monthlySaveEstimate = Math.max(0, Math.round(Math.abs(costDiff) * 4));
 
-    // Perbandingan semua perangkat untuk Tab 2 & Kartu Bawah
+    const monthlySaveEstimate =
+      costDiff > 0
+        ? Math.round(costDiff * 4)
+        : Math.round(((thisW.avgActiveWatt * 2) / 1000) * tarif * 30);
+
     const devComparisons = devices.map((d) => {
-      const mThis = computePeriodMetrics(d.id, thisMonday, nextMonday);
-      const mLast = computePeriodMetrics(d.id, lastMonday, thisMonday);
+      const mThis = computePeriodMetrics(d.id, thisMondayMs, nextMondayMs, 168);
+      const mLast = computePeriodMetrics(d.id, lastMondayMs, thisMondayMs, 168);
       const pct =
         mLast.costRp > 0
           ? Math.round(((mThis.costRp - mLast.costRp) / mLast.costRp) * 100)
-          : 0;
+          : mThis.costRp > 0
+            ? 100
+            : 0;
       return {
         id: d.id,
         nama: d.nama,
@@ -381,7 +494,7 @@ export default function BandingkanPage() {
       },
       allDevicesComparison: devComparisons,
     };
-  }, [activeDevice, devices, readings, tarif]);
+  }, [activeDevice, devices, readings, tarif, evalTimestamp]);
 
   const maxDeviceCost = Math.max(
     ...allDevicesComparison.flatMap((d) => [d.thisCostRp, d.lastCostRp]),
@@ -453,7 +566,6 @@ export default function BandingkanPage() {
         {/* 2. FILTER BAR */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 sm:gap-4">
           <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0">
-            {/* Responsive Device Selector Dropdown (tampil saat mode Minggu Ini vs Lalu) */}
             {activeTab === "weekly" && (
               <div
                 ref={dropdownRef}
@@ -551,29 +663,44 @@ export default function BandingkanPage() {
               </div>
             )}
 
-            {/* Period Selector Badge */}
             <div className="flex items-center gap-2 px-3.5 py-2.5 bg-surface-container-lowest border border-outline-variant/80 rounded-xl shadow-2xs text-on-surface text-xs sm:text-sm font-medium">
               <span className="material-symbols-outlined text-primary-container text-[18px] shrink-0">
                 calendar_today
               </span>
               <span className="whitespace-nowrap">
-                Minggu Ini vs Minggu Lalu
+                Minggu Ini vs Minggu Lalu (WIB)
               </span>
             </div>
           </div>
 
-          {/* Right Badge Context Info */}
-          <div className="flex items-center gap-2 text-on-surface-variant text-xs sm:text-sm bg-surface-container-lowest border border-outline-variant/80 px-3.5 sm:px-4 py-2.5 rounded-xl shadow-2xs self-start lg:self-auto">
-            <span className="material-symbols-outlined text-[18px] text-primary-container shrink-0">
-              bolt
-            </span>
-            <span>
-              Tarif Listrik:{" "}
-              <strong className="text-on-surface font-semibold">
-                Rp {tarif.toLocaleString("id-ID")} / kWh
-              </strong>{" "}
-              • {devices.length} Colokan Terhubung
-            </span>
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+            <button
+              type="button"
+              onClick={() => loadData(true)}
+              disabled={refreshing}
+              className="flex items-center gap-1.5 px-3 py-2.5 bg-surface-container-lowest border border-outline-variant/80 hover:bg-surface-container rounded-xl shadow-2xs text-on-surface text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+            >
+              <span
+                className={`material-symbols-outlined text-[16px] text-primary-container shrink-0 ${
+                  refreshing ? "animate-spin" : ""
+                }`}
+              >
+                sync
+              </span>
+              <span>{refreshing ? "Memperbarui..." : "Perbarui"}</span>
+            </button>
+            <div className="flex items-center gap-2 text-on-surface-variant text-xs sm:text-sm bg-surface-container-lowest border border-outline-variant/80 px-3.5 sm:px-4 py-2.5 rounded-xl shadow-2xs">
+              <span className="material-symbols-outlined text-[18px] text-primary-container shrink-0">
+                bolt
+              </span>
+              <span>
+                Tarif Listrik:{" "}
+                <strong className="text-on-surface font-semibold">
+                  Rp {tarif.toLocaleString("id-ID")} / kWh
+                </strong>{" "}
+                - {devices.length} Colokan Terhubung
+              </span>
+            </div>
           </div>
         </div>
 
@@ -655,7 +782,6 @@ export default function BandingkanPage() {
                 </p>
               </div>
 
-              {/* Legend */}
               <div className="flex items-center gap-4 sm:gap-5 px-3 py-2 bg-surface-container border border-outline-variant/80 rounded-xl self-start sm:self-auto shrink-0">
                 <div className="flex items-center gap-2">
                   <span className="w-3.5 h-3.5 rounded bg-primary-container shadow-2xs" />
@@ -672,11 +798,10 @@ export default function BandingkanPage() {
               </div>
             </div>
 
-            {/* Chart Canvas Container */}
             {loading ? (
               <div className="h-64 rounded-xl bg-surface-container-low animate-pulse" />
             ) : (
-              <div className="relative w-full pt-8 pb-3">
+              <div className="relative w-full pt-12 pb-3">
                 {/* Background Grid Lines & Y-Axis Labels */}
                 <div className="relative h-64 w-full flex flex-col justify-between pointer-events-none text-outline text-[11px] sm:text-xs">
                   {[1, 0.66, 0.33, 0].map((ratio, idx) => (
@@ -704,61 +829,108 @@ export default function BandingkanPage() {
                 </div>
 
                 {/* Grouped Bars Overlay */}
-                <div className="absolute inset-0 top-8 left-15 sm:left-17 right-2 sm:right-4 flex justify-between items-end pb-7 gap-1.5 sm:gap-5">
-                  {dailyBars.map((bar) => (
-                    <div
-                      key={bar.dayShort}
-                      className="flex-1 flex flex-col items-center h-full justify-end group min-w-0"
-                    >
-                      <div className="w-full flex items-end justify-center gap-1 sm:gap-2.5 h-full">
-                        {/* Minggu Lalu */}
-                        <div className="relative flex flex-col items-center h-full justify-end w-3 sm:w-7 md:w-8">
-                          <div
-                            className="w-full bg-outline rounded-t-md transition-all group-hover:opacity-85"
-                            style={{ height: `${bar.lastPct}%` }}
-                          >
-                            <span className="opacity-0 group-hover:opacity-100 absolute -top-7 left-1/2 -translate-x-1/2 bg-inverse-surface text-inverse-on-surface text-[11px] py-0.5 px-1.5 rounded transition-opacity pointer-events-none whitespace-nowrap shadow-sm z-20">
-                              Rp {bar.lastCostRp.toLocaleString("id-ID")}
-                            </span>
-                          </div>
-                        </div>
+                <div
+                  onMouseLeave={() => setHoveredBar(null)}
+                  className="absolute inset-0 top-12 left-15 sm:left-17 right-2 sm:right-4 flex justify-between items-end pb-7 gap-1.5 sm:gap-5"
+                >
+                  {dailyBars.map((bar) => {
+                    const isHoveringLast =
+                      hoveredBar?.day === bar.dayShort &&
+                      hoveredBar?.type === "last";
+                    const isHoveringThis =
+                      hoveredBar?.day === bar.dayShort &&
+                      hoveredBar?.type === "this";
+                    const showStaticPeak = bar.isPeak && hoveredBar === null;
 
-                        {/* Minggu Ini */}
-                        <div className="relative flex flex-col items-center h-full justify-end w-3 sm:w-7 md:w-8">
-                          <div
-                            className="w-full bg-primary-container rounded-t-md transition-all group-hover:opacity-95"
-                            style={{ height: `${bar.thisPct}%` }}
-                          >
-                            {bar.isPeak ? (
-                              <span className="hidden sm:inline-block absolute -top-8 left-1/2 -translate-x-1/2 bg-primary-container text-on-primary text-[11px] py-0.5 px-2 rounded-md shadow-sm whitespace-nowrap font-bold z-10">
-                                Rp {bar.thisCostRp.toLocaleString("id-ID")}{" "}
-                                (Puncak)
-                              </span>
-                            ) : (
-                              <span className="opacity-0 group-hover:opacity-100 absolute -top-7 left-1/2 -translate-x-1/2 bg-inverse-surface text-inverse-on-surface text-[11px] py-0.5 px-1.5 rounded transition-opacity pointer-events-none whitespace-nowrap shadow-sm z-20">
-                                Rp {bar.thisCostRp.toLocaleString("id-ID")}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <span
-                        className={`text-xs sm:text-sm mt-3 ${
-                          bar.isPeak
-                            ? "text-on-surface font-bold"
-                            : "text-on-surface-variant font-medium"
-                        }`}
+                    return (
+                      <div
+                        key={bar.dayShort}
+                        className="relative flex-1 flex flex-col items-center h-full justify-end min-w-0"
                       >
-                        {bar.dayShort}
-                      </span>
-                    </div>
-                  ))}
+                        {/* Tooltip aktif untuk Minggu Lalu */}
+                        {isHoveringLast && (
+                          <div className="absolute -top-9 left-1/2 -translate-x-1/2 bg-stone-800 text-white text-[11px] py-1 px-2.5 rounded-md pointer-events-none whitespace-nowrap shadow-md font-semibold z-50">
+                            Minggu Lalu: Rp{" "}
+                            {bar.lastCostRp.toLocaleString("id-ID")}
+                          </div>
+                        )}
+
+                        {/* Tooltip aktif untuk Minggu Ini */}
+                        {isHoveringThis && (
+                          <div className="absolute -top-9 left-1/2 -translate-x-1/2 bg-primary-container text-on-primary text-[11px] py-1 px-2.5 rounded-md pointer-events-none whitespace-nowrap shadow-md font-bold z-50">
+                            Minggu Ini: Rp{" "}
+                            {bar.thisCostRp.toLocaleString("id-ID")}
+                            {bar.isPeak ? " (Puncak)" : ""}
+                          </div>
+                        )}
+
+                        {/* Badge Puncak statis (hilang otomatis saat bar mana pun sedang di-hover) */}
+                        {showStaticPeak && (
+                          <div className="hidden sm:block absolute -top-9 left-1/2 -translate-x-1/2 bg-primary-container text-on-primary text-[11px] py-1 px-2.5 rounded-md shadow-sm whitespace-nowrap font-bold z-10 pointer-events-none">
+                            Rp {bar.thisCostRp.toLocaleString("id-ID")} (Puncak)
+                          </div>
+                        )}
+
+                        <div className="w-full flex items-end justify-center gap-1 sm:gap-2.5 h-full">
+                          {/* Batang Minggu Lalu */}
+                          <div
+                            onMouseEnter={() =>
+                              setHoveredBar({
+                                day: bar.dayShort,
+                                type: "last",
+                              })
+                            }
+                            onMouseLeave={() => setHoveredBar(null)}
+                            className="flex flex-col items-center h-full justify-end w-3.5 sm:w-7 md:w-8 cursor-pointer"
+                          >
+                            <div
+                              className={`w-full rounded-t-md transition-all ${
+                                isHoveringLast
+                                  ? "bg-stone-600 ring-2 ring-stone-400/50"
+                                  : "bg-outline hover:bg-stone-600"
+                              }`}
+                              style={{ height: `${bar.lastPct}%` }}
+                            />
+                          </div>
+
+                          {/* Batang Minggu Ini */}
+                          <div
+                            onMouseEnter={() =>
+                              setHoveredBar({
+                                day: bar.dayShort,
+                                type: "this",
+                              })
+                            }
+                            onMouseLeave={() => setHoveredBar(null)}
+                            className="flex flex-col items-center h-full justify-end w-3.5 sm:w-7 md:w-8 cursor-pointer"
+                          >
+                            <div
+                              className={`w-full rounded-t-md transition-all ${
+                                isHoveringThis
+                                  ? "bg-primary ring-2 ring-primary-container/40"
+                                  : "bg-primary-container hover:bg-primary"
+                              }`}
+                              style={{ height: `${bar.thisPct}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <span
+                          className={`text-xs sm:text-sm mt-3 ${
+                            bar.isPeak
+                              ? "text-on-surface font-bold"
+                              : "text-on-surface-variant font-medium"
+                          }`}
+                        >
+                          {bar.dayShort}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
 
-            {/* Bottom Annotation Note */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-on-surface-variant text-xs sm:text-sm pt-3 border-t border-outline-variant/80">
               <div className="flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-primary-container shrink-0" />
@@ -804,14 +976,20 @@ export default function BandingkanPage() {
 
             <div className="flex flex-col gap-4">
               {allDevicesComparison.map((dev) => {
-                const thisWidth = Math.max(
-                  6,
-                  Math.round((dev.thisCostRp / maxDeviceCost) * 100),
-                );
-                const lastWidth = Math.max(
-                  6,
-                  Math.round((dev.lastCostRp / maxDeviceCost) * 100),
-                );
+                const thisWidth =
+                  dev.thisCostRp > 0
+                    ? Math.max(
+                        6,
+                        Math.round((dev.thisCostRp / maxDeviceCost) * 100),
+                      )
+                    : 2;
+                const lastWidth =
+                  dev.lastCostRp > 0
+                    ? Math.max(
+                        6,
+                        Math.round((dev.lastCostRp / maxDeviceCost) * 100),
+                      )
+                    : 2;
 
                 return (
                   <div
@@ -895,7 +1073,7 @@ export default function BandingkanPage() {
               </h2>
               <p className="text-xs sm:text-sm text-on-surface-variant mt-0.5">
                 Analisis kuantitatif pemakaian daya{" "}
-                {activeDevice?.nama || "perangkat"} 7 hari terakhir vs pekan
+                {activeDevice?.nama || "perangkat"} minggu ini vs pekan
                 sebelumnya
               </p>
             </div>
@@ -903,7 +1081,7 @@ export default function BandingkanPage() {
               <span className="material-symbols-outlined text-[16px]">
                 sync_alt
               </span>
-              <span>Update otomatis tiap pukul 00.00</span>
+              <span>Siklus Senin–Minggu (WIB)</span>
             </div>
           </div>
 
@@ -1043,7 +1221,7 @@ export default function BandingkanPage() {
                   <td className="py-4 px-4 sm:px-6 text-right whitespace-nowrap">
                     <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-surface-container-high text-on-surface text-xs font-bold border border-outline-variant">
                       <span className="material-symbols-outlined text-[15px]">
-                        add
+                        {diffStats.hoursDiff >= 0 ? "add" : "remove"}
                       </span>
                       <span>
                         {diffStats.hoursDiff >= 0 ? "+" : ""}
