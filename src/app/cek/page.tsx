@@ -1,7 +1,7 @@
 // src/app/cek/page.tsx
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import AppShell from "@/components/AppShell";
 import { createClient } from "@/lib/supabase/supabase";
@@ -15,7 +15,7 @@ interface DeviceRow {
 }
 
 interface ReadingRow {
-  id: string;
+  id?: string;
   device_id: string;
   ts: string;
   p: number;
@@ -37,7 +37,111 @@ interface DeviceBreakdown {
 
 const SLICE_COLORS = ["#1E40AF", "#475569", "#D97706", "#0D9488", "#6366F1"];
 const OFFLINE_THRESHOLD_MS = 120_000;
+const MIN_BIAYA_THRESHOLD = 5000;
+const DEFAULT_TARGET_RP = 48600;
+const POLL_INTERVAL_MS = 15_000;
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 const DAY_LABELS = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+
+function getStartOfTodayWIB(nowMs = Date.now()): string {
+  const wibDate = new Date(nowMs + WIB_OFFSET_MS);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - WIB_OFFSET_MS).toISOString();
+}
+
+function getStartOfMonthWIB(nowMs = Date.now()): string {
+  const wibDate = new Date(nowMs + WIB_OFFSET_MS);
+  wibDate.setUTCDate(1);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - WIB_OFFSET_MS).toISOString();
+}
+
+function getStartOfNDaysAgoWIB(daysBack: number, nowMs = Date.now()): string {
+  const wibDate = new Date(nowMs + WIB_OFFSET_MS);
+  wibDate.setUTCDate(wibDate.getUTCDate() - daysBack);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - WIB_OFFSET_MS).toISOString();
+}
+
+function getWibDayKey(tsOrMs: string | number): string {
+  const ms = typeof tsOrMs === "number" ? tsOrMs : new Date(tsOrMs).getTime();
+  const wib = new Date(ms + WIB_OFFSET_MS);
+  return `${wib.getUTCFullYear()}-${wib.getUTCMonth()}-${wib.getUTCDate()}`;
+}
+
+/**
+ * Menghitung total akumulasi kWh perangkat dari array readings (ascending).
+ * Selaras dengan Dashboard & Hemat: aman terhadap reset counter PZEM-004T
+ * serta menggunakan integrasi daya aktif apabila counter e_wh statis/0.
+ */
+function calculateSafeEnergyKwh(devReads: ReadingRow[]): number {
+  if (devReads.length === 0) return 0;
+
+  if (devReads.length === 1) {
+    const watt = Math.max(0, Number(devReads[0].p) || 0);
+    return (watt * 15) / 3_600_000;
+  }
+
+  let totalWhFromCounter = 0;
+  let totalWhFromPower = 0;
+
+  for (let idx = 1; idx < devReads.length; idx++) {
+    const prev = devReads[idx - 1];
+    const curr = devReads[idx];
+
+    const prevWh = Number(prev.e_wh) || 0;
+    const currWh = Number(curr.e_wh) || 0;
+
+    if (currWh >= prevWh) {
+      totalWhFromCounter += currWh - prevWh;
+    } else {
+      totalWhFromCounter += currWh;
+    }
+
+    const dtHours = Math.max(
+      0,
+      (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+    );
+    const validHours = Math.min(dtHours, 15 / 60);
+    const avgWatt =
+      (Math.max(0, Number(prev.p) || 0) + Math.max(0, Number(curr.p) || 0)) / 2;
+    totalWhFromPower += avgWatt * validHours;
+  }
+
+  const effectiveWh =
+    totalWhFromCounter > 0 ? totalWhFromCounter : totalWhFromPower;
+
+  return effectiveWh / 1000;
+}
+
+/**
+ * Menghitung durasi nyala aktual (jam) dari array readings suatu perangkat dalam 1 hari.
+ * Hanya menghitung interval saat daya > 2 W agar tidak bias oleh periode standby 0 W.
+ */
+function calculateDeviceActiveHours(devList: ReadingRow[]): number {
+  if (devList.length === 0) return 0;
+  if (devList.length === 1) {
+    return Number(devList[0].p) > 2 ? 0.25 : 0;
+  }
+
+  let activeHours = 0;
+  for (let idx = 1; idx < devList.length; idx++) {
+    const prev = devList[idx - 1];
+    const curr = devList[idx];
+    const prevActive = Number(prev.p) > 2;
+    const currActive = Number(curr.p) > 2;
+
+    if (prevActive || currActive) {
+      const dtHours = Math.max(
+        0,
+        (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+      );
+      activeHours += Math.min(dtHours, 15 / 60);
+    }
+  }
+
+  return Math.min(24, activeHours);
+}
 
 function getDeviceIcon(nama: string, jenis?: string | null): string {
   const text = `${nama} ${jenis || ""}`.toLowerCase();
@@ -68,113 +172,164 @@ function getDeviceIcon(nama: string, jenis?: string | null): string {
 export default function CekPage() {
   const supabase = useMemo(() => createClient(), []);
 
-  const [period, setPeriod] = useState<"today" | "7d" | "month">("month");
+  const [period, setPeriod] = useState<"today" | "7d" | "month">("today");
   const [devices, setDevices] = useState<DeviceRow[]>([]);
-  const [readings, setReadings] = useState<ReadingRow[]>([]);
-  const [sevenDayReadings, setSevenDayReadings] = useState<ReadingRow[]>([]);
+  const [allReadings, setAllReadings] = useState<ReadingRow[]>([]);
   const [tarif, setTarif] = useState<number>(1444.7);
-  const [batasAmanRp, setBatasAmanRp] = useState<number>(50000);
-  // null = default (tampilkan gabungan semua perangkat tanpa ada item "Semua Perangkat" di daftar)
+  const [batasAmanRp, setBatasAmanRp] = useState<number>(DEFAULT_TARGET_RP);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
 
   const [editingTarif, setEditingTarif] = useState<boolean>(false);
   const [tarifInput, setTarifInput] = useState<string>("1444.7");
   const [savingTarif, setSavingTarif] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [evalTimestamp, setEvalTimestamp] = useState<number>(() => Date.now());
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) {
-      setLoading(false);
-      return;
-    }
-
-    const [{ data: profile }, { data: budgetRule }, { data: devsData }] =
-      await Promise.all([
-        supabase
-          .from("profiles")
-          .select("tarif_per_kwh")
-          .eq("id", user.id)
-          .single(),
-        supabase
-          .from("user_thresholds")
-          .select("ambang")
-          .eq("user_id", user.id)
-          .eq("tipe", "estimasi_biaya")
-          .single(),
-        supabase
-          .from("devices")
-          .select("id, nama, jenis_beban, lokasi, last_seen_at")
-          .eq("user_id", user.id)
-          .order("created_at", { ascending: true }),
-      ]);
-
-    if (profile?.tarif_per_kwh) {
-      const tVal = Number(profile.tarif_per_kwh);
-      setTarif(tVal);
-      setTarifInput(String(tVal));
-    }
-    if (budgetRule?.ambang) {
-      setBatasAmanRp(Number(budgetRule.ambang));
-    }
-
-    const devList = (devsData as DeviceRow[]) || [];
-    setDevices(devList);
-
-    if (devList.length === 0) {
-      setReadings([]);
-      setSevenDayReadings([]);
-      setLoading(false);
-      return;
-    }
-
-    const devIds = devList.map((d) => d.id);
-
-    const startPeriod = new Date();
-    if (period === "today") {
-      startPeriod.setHours(0, 0, 0, 0);
-    } else if (period === "7d") {
-      startPeriod.setDate(startPeriod.getDate() - 7);
-      startPeriod.setHours(0, 0, 0, 0);
-    } else {
-      startPeriod.setDate(1);
-      startPeriod.setHours(0, 0, 0, 0);
-    }
-
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
-    sevenDaysAgo.setHours(0, 0, 0, 0);
-
-    const [{ data: periodReads }, { data: weekReads }] = await Promise.all([
-      supabase
-        .from("readings")
-        .select("id, device_id, ts, p, e_wh")
-        .in("device_id", devIds)
-        .gte("ts", startPeriod.toISOString())
-        .order("ts", { ascending: true })
-        .limit(10000),
-      supabase
-        .from("readings")
-        .select("id, device_id, ts, p, e_wh")
-        .in("device_id", devIds)
-        .gte("ts", sevenDaysAgo.toISOString())
-        .order("ts", { ascending: true })
-        .limit(10000),
-    ]);
-
-    setReadings((periodReads as ReadingRow[]) || []);
-    setSevenDayReadings((weekReads as ReadingRow[]) || []);
-    setLoading(false);
-  }, [supabase, period]);
+  const editingTarifRef = useRef<boolean>(false);
+  const fetchSeqRef = useRef<number>(0);
 
   useEffect(() => {
-    loadData();
+    editingTarifRef.current = editingTarif;
+  }, [editingTarif]);
+
+  const loadData = useCallback(
+    async (silent = false) => {
+      const currentSeq = ++fetchSeqRef.current;
+
+      if (!silent) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
+      }
+
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      if (!user) {
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+
+      const [{ data: profile }, { data: budgetRule }, { data: devsData }] =
+        await Promise.all([
+          supabase
+            .from("profiles")
+            .select("tarif_per_kwh")
+            .eq("id", user.id)
+            .maybeSingle(),
+          supabase
+            .from("user_thresholds")
+            .select("ambang")
+            .eq("user_id", user.id)
+            .eq("tipe", "estimasi_biaya")
+            .maybeSingle(),
+          supabase
+            .from("devices")
+            .select("id, nama, jenis_beban, lokasi, last_seen_at")
+            .eq("user_id", user.id)
+            .order("created_at", { ascending: true }),
+        ]);
+
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      if (profile?.tarif_per_kwh) {
+        const tVal = Number(profile.tarif_per_kwh);
+        setTarif(tVal);
+        if (!editingTarifRef.current) {
+          setTarifInput(String(tVal));
+        }
+      }
+      if (budgetRule?.ambang != null) {
+        setBatasAmanRp(
+          Math.max(
+            MIN_BIAYA_THRESHOLD,
+            Number(budgetRule.ambang) || DEFAULT_TARGET_RP,
+          ),
+        );
+      }
+
+      const devList = (devsData as DeviceRow[]) || [];
+      setDevices(devList);
+
+      if (devList.length === 0) {
+        setAllReadings([]);
+        setEvalTimestamp(Date.now());
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+
+      const nowMs = Date.now();
+      const monthStartMs = new Date(getStartOfMonthWIB(nowMs)).getTime();
+      const sevenDaysStartMs = new Date(
+        getStartOfNDaysAgoWIB(6, nowMs),
+      ).getTime();
+      const earliestIso = new Date(
+        Math.min(monthStartMs, sevenDaysStartMs),
+      ).toISOString();
+
+      const devIds = devList.map((d) => d.id);
+      const { data: readsData } = await supabase
+        .from("readings")
+        .select("id, device_id, ts, p, e_wh")
+        .in("device_id", devIds)
+        .gte("ts", earliestIso)
+        .order("ts", { ascending: false })
+        .limit(25000);
+
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      const chronologicalReads = ((readsData as ReadingRow[]) || []).reverse();
+      setAllReadings(chronologicalReads);
+      setEvalTimestamp(Date.now());
+      setLoading(false);
+      setRefreshing(false);
+    },
+    [supabase],
+  );
+
+  useEffect(() => {
+    loadData(false);
+    const interval = setInterval(() => {
+      loadData(true);
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
   }, [loadData]);
 
-  // Hitung rincian kontribusi setiap perangkat (total tepat 100%)
+  // Filter pembacaan sesuai tab periode aktif ("today" | "7d" | "month")
+  const periodReadings = useMemo(() => {
+    const startMs =
+      period === "today"
+        ? new Date(getStartOfTodayWIB(evalTimestamp)).getTime()
+        : period === "7d"
+          ? new Date(getStartOfNDaysAgoWIB(6, evalTimestamp)).getTime()
+          : new Date(getStartOfMonthWIB(evalTimestamp)).getTime();
+
+    return allReadings.filter((r) => new Date(r.ts).getTime() >= startMs);
+  }, [allReadings, period, evalTimestamp]);
+
+  // Pembacaan bulan berjalan (selalu sejak tanggal 1 WIB untuk Perkiraan Akhir Bulan)
+  const monthReadings = useMemo(() => {
+    const monthStartMs = new Date(getStartOfMonthWIB(evalTimestamp)).getTime();
+    return allReadings.filter((r) => new Date(r.ts).getTime() >= monthStartMs);
+  }, [allReadings, evalTimestamp]);
+
+  // Pembacaan 7 hari terakhir WIB untuk mini bar chart
+  const sevenDayReadings = useMemo(() => {
+    const sevenDaysStartMs = new Date(
+      getStartOfNDaysAgoWIB(6, evalTimestamp),
+    ).getTime();
+    return allReadings.filter(
+      (r) => new Date(r.ts).getTime() >= sevenDaysStartMs,
+    );
+  }, [allReadings, evalTimestamp]);
+
+  // Hitung rincian kontribusi setiap perangkat pada periode terpilih + proyeksi akhir bulan yang konsisten
   const { breakdown, totalKwh, totalBiaya, projectedMonthRp } = useMemo(() => {
     if (devices.length === 0) {
       return {
@@ -185,26 +340,26 @@ export default function CekPage() {
       };
     }
 
-    const now = Date.now();
+    let totalMonthKwhAll = 0;
+
     const rawItems = devices.map((dev, idx) => {
-      const devReads = readings.filter((r) => r.device_id === dev.id);
+      const devPeriodReads = periodReadings.filter(
+        (r) => r.device_id === dev.id,
+      );
+      const devMonthReads = monthReadings.filter((r) => r.device_id === dev.id);
+
+      totalMonthKwhAll += calculateSafeEnergyKwh(devMonthReads);
+
       const isOnline =
         !!dev.last_seen_at &&
-        now - new Date(dev.last_seen_at).getTime() <= OFFLINE_THRESHOLD_MS;
+        evalTimestamp - new Date(dev.last_seen_at).getTime() <=
+          OFFLINE_THRESHOLD_MS;
 
-      let kwh = 0;
-      if (devReads.length > 1) {
-        const deltaWh = Math.max(
-          0,
-          Number(devReads[devReads.length - 1].e_wh) - Number(devReads[0].e_wh),
-        );
-        kwh = deltaWh / 1000;
-      } else if (devReads.length === 1) {
-        kwh = Math.max(0.001, Number(devReads[0].p) / 1000);
-      }
-
+      const kwh = calculateSafeEnergyKwh(devPeriodReads);
       const latestRead =
-        devReads.length > 0 ? devReads[devReads.length - 1] : null;
+        devMonthReads.length > 0
+          ? devMonthReads[devMonthReads.length - 1]
+          : null;
       const latestWatt =
         isOnline && latestRead ? Math.round(Number(latestRead.p)) : 0;
 
@@ -241,10 +396,13 @@ export default function CekPage() {
       return { ...item, persen };
     });
 
-    const todayDate = new Date().getDate();
-    const elapsedDays =
-      period === "today" ? 1 : period === "7d" ? 7 : Math.max(1, todayDate);
-    const projected = Math.round((sumBiaya / elapsedDays) * 30);
+    // Selaras dengan Dashboard & Hemat: ekstrapolasi rata-rata biaya harian bulan berjalan ke 30 hari
+    const rawMonthCostRp = totalMonthKwhAll * tarif;
+    const wibDayOfMonth = Math.max(
+      1,
+      new Date(evalTimestamp + WIB_OFFSET_MS).getUTCDate(),
+    );
+    const projected = Math.round((rawMonthCostRp / wibDayOfMonth) * 30);
 
     return {
       breakdown: enriched,
@@ -252,15 +410,14 @@ export default function CekPage() {
       totalBiaya: sumBiaya,
       projectedMonthRp: projected,
     };
-  }, [devices, readings, tarif, period]);
+  }, [devices, periodReadings, monthReadings, tarif, evalTimestamp]);
 
-  // Perangkat fokus saat user mengklik salah satu alat (null = default gabungan semua)
   const focusedDevice = useMemo(() => {
     if (!selectedDeviceId || breakdown.length === 0) return null;
     return breakdown.find((b) => b.id === selectedDeviceId) || null;
   }, [breakdown, selectedDeviceId]);
 
-  // Data 7 hari terakhir untuk mini bar chart (gabungan semua alat jika null, atau alat terpilih)
+  // Data 7 hari terakhir (WIB) untuk mini bar chart
   const sevenDayStats = useMemo(() => {
     const days: {
       key: string;
@@ -271,16 +428,16 @@ export default function CekPage() {
       isPeak: boolean;
     }[] = [];
 
-    const baseDate = new Date();
-    baseDate.setHours(0, 0, 0, 0);
+    const baseWib = new Date(evalTimestamp + WIB_OFFSET_MS);
+    baseWib.setUTCHours(0, 0, 0, 0);
 
     for (let offset = 6; offset >= 0; offset--) {
-      const d = new Date(baseDate);
-      d.setDate(baseDate.getDate() - offset);
-      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      const d = new Date(baseWib);
+      d.setUTCDate(baseWib.getUTCDate() - offset);
+      const key = `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`;
       days.push({
         key,
-        dayName: DAY_LABELS[d.getDay()],
+        dayName: DAY_LABELS[d.getUTCDay()],
         hoursActive: 0,
         costRp: 0,
         pctHeight: 12,
@@ -298,8 +455,7 @@ export default function CekPage() {
 
     const byDay = new Map<string, ReadingRow[]>();
     targetReads.forEach((r) => {
-      const dt = new Date(r.ts);
-      const key = `${dt.getFullYear()}-${dt.getMonth()}-${dt.getDate()}`;
+      const key = getWibDayKey(r.ts);
       const list = byDay.get(key) || [];
       list.push(r);
       byDay.set(key, list);
@@ -315,32 +471,21 @@ export default function CekPage() {
           perDev.set(r.device_id, arr);
         });
 
-        let totalDeltaWh = 0;
-        let totalHoursDay = 0;
+        let totalDayKwh = 0;
+        let maxDeviceHours = 0;
+        let sumDeviceHours = 0;
 
         perDev.forEach((devList) => {
-          const deltaWh =
-            devList.length > 1
-              ? Math.max(
-                  0,
-                  Number(devList[devList.length - 1].e_wh) -
-                    Number(devList[0].e_wh),
-                )
-              : Number(devList[0].p) * 0.25;
-          const avgWatt =
-            devList.reduce((sum, item) => sum + Number(item.p), 0) /
-            devList.length;
-          const estHours =
-            avgWatt > 2
-              ? Math.min(24, deltaWh / avgWatt)
-              : devList.length * 0.25;
-
-          totalDeltaWh += deltaWh;
-          totalHoursDay += estHours;
+          totalDayKwh += calculateSafeEnergyKwh(devList);
+          const devHours = calculateDeviceActiveHours(devList);
+          sumDeviceHours += devHours;
+          if (devHours > maxDeviceHours) maxDeviceHours = devHours;
         });
 
-        dayItem.hoursActive = Number(Math.min(24, totalHoursDay).toFixed(1));
-        dayItem.costRp = Math.round((totalDeltaWh / 1000) * tarif);
+        // Jika fokus 1 alat: pakai jam nyala alat tsb; jika gabungan: pakai durasi aktif terpanjang hari itu
+        const displayHours = focusedDevice ? sumDeviceHours : maxDeviceHours;
+        dayItem.hoursActive = Number(Math.min(24, displayHours).toFixed(1));
+        dayItem.costRp = Math.round(totalDayKwh * tarif);
       }
     });
 
@@ -373,7 +518,7 @@ export default function CekPage() {
       peakDay: maxHours > 0 ? peakItem : null,
       savingEstimateRp,
     };
-  }, [focusedDevice, breakdown, sevenDayReadings, tarif]);
+  }, [focusedDevice, breakdown, sevenDayReadings, tarif, evalTimestamp]);
 
   const handleToggleDevice = (id: string) => {
     setSelectedDeviceId((prev) => (prev === id ? null : id));
@@ -393,11 +538,11 @@ export default function CekPage() {
       .update({ tarif_per_kwh: parsed })
       .eq("id", user.id);
     setTarif(parsed);
+    setTarifInput(String(parsed));
     setSavingTarif(false);
     setEditingTarif(false);
   };
 
-  // Hitung segmen SVG Donut Chart (Radius = 70, Circumference = 439.82)
   const circumference = 2 * Math.PI * 70;
   let cumulativeDash = 0;
   const donutSegments = breakdown.map((item) => {
@@ -422,6 +567,11 @@ export default function CekPage() {
     0,
   );
   const onlineCountAll = breakdown.filter((item) => item.isOnline).length;
+
+  const formattedTotalKwh =
+    totalKwh > 0 && totalKwh < 0.1
+      ? totalKwh.toFixed(3).replace(".", ",")
+      : totalKwh.toFixed(2).replace(".", ",");
 
   return (
     <AppShell>
@@ -448,7 +598,7 @@ export default function CekPage() {
           </div>
 
           {/* Filter Controls Toolbar */}
-          <div className="w-full lg:w-auto flex flex-wrap flex-col items-center justify-between sm:justify-start gap-2 bg-surface-container-low border border-outline-variant/60 p-1.5 rounded-xl shadow-2xs">
+          <div className="w-full lg:w-auto flex flex-wrap items-center justify-between sm:justify-start gap-2 bg-surface-container-low border border-outline-variant/60 p-1.5 rounded-xl shadow-2xs">
             <div className="inline-flex items-center gap-1 flex-1 sm:flex-initial">
               <button
                 type="button"
@@ -484,6 +634,21 @@ export default function CekPage() {
                 Bulan Ini
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => loadData(true)}
+              disabled={refreshing}
+              title="Perbarui Data"
+              className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant/70 hover:bg-surface-container text-on-surface text-xs font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+            >
+              <span
+                className={`material-symbols-outlined text-[16px] text-primary-container ${
+                  refreshing ? "animate-spin" : ""
+                }`}
+              >
+                sync
+              </span>
+            </button>
           </div>
         </header>
 
@@ -568,15 +733,20 @@ export default function CekPage() {
                         ).toLocaleString("id-ID")}
                       </span>
                       <span className="text-xs text-on-surface-variant mt-0.5">
-                        {(focusedDevice ? focusedDevice.kwh : totalKwh)
-                          .toFixed(2)
-                          .replace(".", ",")}{" "}
+                        {(() => {
+                          const kwhVal = focusedDevice
+                            ? focusedDevice.kwh
+                            : totalKwh;
+                          return kwhVal > 0 && kwhVal < 0.1
+                            ? kwhVal.toFixed(3).replace(".", ",")
+                            : kwhVal.toFixed(2).replace(".", ",");
+                        })()}{" "}
                         kWh terukur
                       </span>
                     </div>
                   </div>
 
-                  {/* Quick Stat Tiles (Hanya masing-masing perangkat) */}
+                  {/* Quick Stat Tiles */}
                   <div className="flex flex-col gap-2.5 w-full sm:max-w-[220px]">
                     {breakdown.map((item) => {
                       const isSelected = selectedDeviceId === item.id;
@@ -614,6 +784,10 @@ export default function CekPage() {
                   {breakdown.map((item, idx) => {
                     const isTop = idx === 0 && totalKwh > 0;
                     const isFocused = selectedDeviceId === item.id;
+                    const itemKwhFormatted =
+                      item.kwh > 0 && item.kwh < 0.1
+                        ? item.kwh.toFixed(3).replace(".", ",")
+                        : item.kwh.toFixed(2).replace(".", ",");
 
                     return (
                       <div
@@ -679,8 +853,7 @@ export default function CekPage() {
 
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                           <span className="text-xs sm:text-sm text-on-surface-variant">
-                            {item.kwh.toFixed(2).replace(".", ",")} kWh terukur
-                            kumulatif
+                            {itemKwhFormatted} kWh terukur kumulatif
                           </span>
                           <button
                             type="button"
@@ -751,9 +924,8 @@ export default function CekPage() {
                   </span>
                 </div>
                 <div className="font-bold text-base sm:text-lg text-on-surface tracking-tight break-words">
-                  {totalKwh.toFixed(2).replace(".", ",")} kWh × Rp{" "}
-                  {tarif.toLocaleString("id-ID")} = Rp{" "}
-                  {Math.round(totalBiaya).toLocaleString("id-ID")}
+                  {formattedTotalKwh} kWh × Rp {tarif.toLocaleString("id-ID")} =
+                  Rp {Math.round(totalBiaya).toLocaleString("id-ID")}
                 </div>
                 <p className="text-xs sm:text-sm text-on-surface-variant leading-relaxed">
                   Dihitung dari kumulatif pembacaan sensor energi{" "}
@@ -815,7 +987,10 @@ export default function CekPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setEditingTarif(true)}
+                    onClick={() => {
+                      setTarifInput(String(tarif));
+                      setEditingTarif(true);
+                    }}
                     className="min-h-[36px] px-3 py-1.5 rounded-lg bg-surface-container-lowest text-xs font-bold text-primary-container hover:bg-surface-container-high transition-colors shadow-2xs cursor-pointer shrink-0 whitespace-nowrap"
                   >
                     Ubah
