@@ -1,7 +1,7 @@
 // src/app/dashboard/page.tsx
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import AppShell from "@/components/AppShell";
 import { createClient } from "@/lib/supabase/supabase";
@@ -25,7 +25,7 @@ interface Device {
 }
 
 interface Reading {
-  id: string;
+  id?: string;
   device_id: string;
   ts: string;
   p: number;
@@ -35,6 +35,8 @@ interface Reading {
 }
 
 const OFFLINE_THRESHOLD_MS = 120_000; // > 2 menit tanpa data = Offline
+const MIN_BIAYA_THRESHOLD = 5000;
+const DEFAULT_TARGET_RP = 48600;
 
 function getDeviceIcon(nama: string): string {
   const lower = nama.toLowerCase();
@@ -68,11 +70,23 @@ function getStartOfTodayWIB(): string {
 }
 
 /**
- * Menghitung total akumulasi kWh perangkat hari ini dari array readings (ascending).
- * Aman terhadap reset counter PZEM-004T (e_wh kembali ke 0 di tengah hari)
- * dan tetap menghitung integrasi daya jika e_wh belum sempat naik 1 Wh.
+ * Awal bulan berjalan (tanggal 1 pukul 00:00:00 WIB / Asia/Jakarta) dalam format ISO UTC
  */
-function calculateDeviceKwhToday(devReads: Reading[]): number {
+function getStartOfMonthWIB(): string {
+  const now = new Date();
+  const wibOffsetMs = 7 * 60 * 60 * 1000;
+  const wibDate = new Date(now.getTime() + wibOffsetMs);
+  wibDate.setUTCDate(1);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - wibOffsetMs).toISOString();
+}
+
+/**
+ * Menghitung total akumulasi kWh perangkat dari array readings (ascending).
+ * Selaras dengan logika pada halaman /hemat: aman terhadap reset counter PZEM-004T
+ * serta menggunakan integrasi daya aktif apabila counter e_wh statis/0.
+ */
+function calculateSafeEnergyKwh(devReads: Reading[]): number {
   if (devReads.length === 0) return 0;
 
   if (devReads.length === 1) {
@@ -80,51 +94,50 @@ function calculateDeviceKwhToday(devReads: Reading[]): number {
     return (watt * 15) / 3_600_000;
   }
 
-  let totalWh = 0;
+  let totalWhFromCounter = 0;
+  let totalWhFromPower = 0;
+
   for (let idx = 1; idx < devReads.length; idx++) {
-    const prevWh = Number(devReads[idx - 1].e_wh) || 0;
-    const currWh = Number(devReads[idx].e_wh) || 0;
+    const prev = devReads[idx - 1];
+    const curr = devReads[idx];
+
+    const prevWh = Number(prev.e_wh) || 0;
+    const currWh = Number(curr.e_wh) || 0;
 
     if (currWh >= prevWh) {
-      totalWh += currWh - prevWh;
+      totalWhFromCounter += currWh - prevWh;
     } else {
-      // Terjadi reset pada penghitung energi PZEM-004T
-      totalWh += currWh;
+      // Counter PZEM-004T reset ke 0
+      totalWhFromCounter += currWh;
     }
+
+    const dtHours = Math.max(
+      0,
+      (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+    );
+    const validHours = Math.min(dtHours, 15 / 60);
+    const avgWatt =
+      (Math.max(0, Number(prev.p) || 0) + Math.max(0, Number(curr.p) || 0)) / 2;
+    totalWhFromPower += avgWatt * validHours;
   }
 
-  if (totalWh === 0) {
-    let estimatedWh = 0;
-    for (let idx = 1; idx < devReads.length; idx++) {
-      const dtHours = Math.max(
-        0,
-        (new Date(devReads[idx].ts).getTime() -
-          new Date(devReads[idx - 1].ts).getTime()) /
-          3_600_000,
-      );
-      const validHours = Math.min(dtHours, 5 / 60);
-      const avgWatt =
-        (Math.max(0, Number(devReads[idx - 1].p) || 0) +
-          Math.max(0, Number(devReads[idx].p) || 0)) /
-        2;
-      estimatedWh += avgWatt * validHours;
-    }
-    return estimatedWh / 1000;
-  }
+  const effectiveWh =
+    totalWhFromCounter > 0 ? totalWhFromCounter : totalWhFromPower;
 
-  return totalWh / 1000;
+  return effectiveWh / 1000;
 }
 
 export default function DashboardPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [devices, setDevices] = useState<Device[]>([]);
-  const [readings, setReadings] = useState<Reading[]>([]);
+  const [monthReadings, setMonthReadings] = useState<Reading[]>([]);
   const [tarif, setTarif] = useState<number>(1444.7);
-  const [ambangBiaya, setAmbangBiaya] = useState<number>(50000);
+  const [ambangBiaya, setAmbangBiaya] = useState<number>(DEFAULT_TARGET_RP);
   const [chartUnit, setChartUnit] = useState<"rupiah" | "kwh">("rupiah");
   const [loading, setLoading] = useState<boolean>(true);
   const [evalTimestamp, setEvalTimestamp] = useState<number>(() => Date.now());
+  const fetchSeqRef = useRef<number>(0);
 
   // State Slide-Over Drawer Troubleshooting Alat Offline
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
@@ -136,9 +149,13 @@ export default function DashboardPage() {
   >("idle");
 
   const fetchDashboardData = useCallback(async () => {
+    const currentSeq = ++fetchSeqRef.current;
+
     const {
       data: { user },
     } = await supabase.auth.getUser();
+    if (currentSeq !== fetchSeqRef.current) return;
+
     if (!user) {
       setLoading(false);
       return;
@@ -150,13 +167,13 @@ export default function DashboardPage() {
           .from("profiles")
           .select("tarif_per_kwh")
           .eq("id", user.id)
-          .single(),
+          .maybeSingle(),
         supabase
           .from("user_thresholds")
           .select("ambang")
           .eq("user_id", user.id)
           .eq("tipe", "estimasi_biaya")
-          .single(),
+          .maybeSingle(),
         supabase
           .from("devices")
           .select("*")
@@ -164,34 +181,42 @@ export default function DashboardPage() {
           .order("created_at", { ascending: true }),
       ]);
 
+    if (currentSeq !== fetchSeqRef.current) return;
+
     const userDevices = (devs as Device[]) || [];
     if (profile?.tarif_per_kwh) setTarif(Number(profile.tarif_per_kwh));
-    if (rule?.ambang) setAmbangBiaya(Number(rule.ambang));
+    if (rule?.ambang != null) {
+      setAmbangBiaya(
+        Math.max(MIN_BIAYA_THRESHOLD, Number(rule.ambang) || DEFAULT_TARGET_RP),
+      );
+    }
     setDevices(userDevices);
 
     if (userDevices.length === 0) {
-      setReadings([]);
+      setMonthReadings([]);
       setEvalTimestamp(Date.now());
       setLoading(false);
       return;
     }
 
-    const todayStartIso = getStartOfTodayWIB();
+    const monthStartIso = getStartOfMonthWIB();
 
-    // Ambil 5000 pembacaan TERBARU hari ini terlebih dahulu agar data terkini tidak terpotong limit
+    // Ambil pembacaan TERBARU sejak awal bulan WIB lalu balikkan ke kronologis
     const { data: reads } = await supabase
       .from("readings")
-      .select("*")
+      .select("id, device_id, ts, p, e_wh, v, i")
       .in(
         "device_id",
         userDevices.map((d) => d.id),
       )
-      .gte("ts", todayStartIso)
+      .gte("ts", monthStartIso)
       .order("ts", { ascending: false })
-      .limit(5000);
+      .limit(25000);
+
+    if (currentSeq !== fetchSeqRef.current) return;
 
     const chronologicalReads = ((reads as Reading[]) || []).reverse();
-    setReadings(chronologicalReads);
+    setMonthReadings(chronologicalReads);
     setEvalTimestamp(Date.now());
     setLoading(false);
   }, [supabase]);
@@ -202,12 +227,23 @@ export default function DashboardPage() {
     return () => clearInterval(timer);
   }, [fetchDashboardData]);
 
-  // Evaluasi status setiap perangkat
+  // Pisahkan pembacaan hari ini (sejak 00:00 WIB) untuk statistik harian & grafik
+  const todayReadings = useMemo(() => {
+    const todayStartMs = new Date(getStartOfTodayWIB()).getTime();
+    return monthReadings.filter(
+      (r) => new Date(r.ts).getTime() >= todayStartMs,
+    );
+  }, [monthReadings]);
+
+  // Evaluasi status setiap perangkat (hari ini & akumulasi bulan berjalan)
   const deviceStats = useMemo(() => {
     return devices.map((dev) => {
-      const devReads = readings.filter((r) => r.device_id === dev.id);
+      const devMonthReads = monthReadings.filter((r) => r.device_id === dev.id);
+      const devTodayReads = todayReadings.filter((r) => r.device_id === dev.id);
       const latest =
-        devReads.length > 0 ? devReads[devReads.length - 1] : undefined;
+        devMonthReads.length > 0
+          ? devMonthReads[devMonthReads.length - 1]
+          : undefined;
 
       const isOffline =
         !dev.last_seen_at ||
@@ -215,11 +251,13 @@ export default function DashboardPage() {
           OFFLINE_THRESHOLD_MS;
 
       const currentWatt = !isOffline && latest ? Number(latest.p) : 0;
-      const kwhToday = calculateDeviceKwhToday(devReads);
+      const kwhToday = calculateSafeEnergyKwh(devTodayReads);
+      const kwhMonth = calculateSafeEnergyKwh(devMonthReads);
       const costPerHour = (currentWatt / 1000) * tarif;
 
       const lastSeenFormatted = dev.last_seen_at
         ? new Date(dev.last_seen_at).toLocaleTimeString("id-ID", {
+            timeZone: "Asia/Jakarta",
             hour: "2-digit",
             minute: "2-digit",
           })
@@ -230,12 +268,13 @@ export default function DashboardPage() {
         isOffline,
         currentWatt,
         kwhToday,
+        kwhMonth,
         costPerHour,
         lastSeenFormatted,
-        hasReadings: devReads.length > 0,
+        hasReadings: devTodayReads.length > 0,
       };
     });
-  }, [devices, readings, evalTimestamp, tarif]);
+  }, [devices, monthReadings, todayReadings, evalTimestamp, tarif]);
 
   const offlineDevices = deviceStats.filter((d) => d.isOffline);
   const onlineDevices = deviceStats.filter((d) => !d.isOffline);
@@ -246,18 +285,39 @@ export default function DashboardPage() {
   );
   const totalKwhToday = deviceStats.reduce((sum, d) => sum + d.kwhToday, 0);
   const biayaHariIni = totalKwhToday * tarif;
-  const estimasiBiayaBulan = biayaHariIni * 30;
+
+  // Realisasi bulan berjalan & ekstrapolasi akhir bulan (selaras 100% dengan /hemat)
+  const totalMonthKwh = deviceStats.reduce((sum, d) => sum + d.kwhMonth, 0);
+  const rawBiayaBulanIni = totalMonthKwh * tarif;
+  const biayaBulanIni = Math.round(rawBiayaBulanIni);
+
+  const wibDayOfMonth = Math.max(
+    1,
+    new Date(evalTimestamp + 7 * 60 * 60 * 1000).getUTCDate(),
+  );
+  const estimasiBiayaBulan = Math.round(
+    (rawBiayaBulanIni / wibDayOfMonth) * 30,
+  );
 
   const isOverBudget = estimasiBiayaBulan > ambangBiaya;
   const selisihBatas = Math.abs(estimasiBiayaBulan - ambangBiaya);
 
-  // Target kuota kWh bulanan diturunkan dari ambangBiaya / tarif
-  const batasKwhBulan = tarif > 0 ? ambangBiaya / tarif : 34.6;
-  const proyeksiKwhBulan = totalKwhToday * 30;
+  // Kuota hemat terpakai dari realisasi bulan berjalan (selaras 100% dengan /hemat)
+  const batasKwhBulan = tarif > 0 ? ambangBiaya / tarif : 0;
   const kuotaPersenRaw =
-    batasKwhBulan > 0 ? (proyeksiKwhBulan / batasKwhBulan) * 100 : 0;
-  const kuotaPersen = Math.min(100, Math.round(kuotaPersenRaw));
-  const sisaKwh = Math.max(0, batasKwhBulan - proyeksiKwhBulan);
+    ambangBiaya > 0 ? Math.min(100, (rawBiayaBulanIni / ambangBiaya) * 100) : 0;
+  const kuotaPersen = Math.round(kuotaPersenRaw);
+  const kuotaPersenDisplay =
+    kuotaPersenRaw > 0 && kuotaPersenRaw < 1
+      ? kuotaPersenRaw.toFixed(1).replace(".", ",")
+      : String(kuotaPersen);
+  const sisaKwh = Math.max(0, batasKwhBulan - totalMonthKwh);
+  const isQuotaExceeded = rawBiayaBulanIni > ambangBiaya;
+
+  const formattedMonthKwh =
+    totalMonthKwh > 0 && totalMonthKwh < 0.1
+      ? totalMonthKwh.toFixed(3).replace(".", ",")
+      : totalMonthKwh.toFixed(2).replace(".", ",");
 
   // Perangkat dengan konsumsi hari ini tertinggi (untuk analisis & tips hemat)
   const topConsumer = useMemo(() => {
@@ -265,9 +325,9 @@ export default function DashboardPage() {
     return [...deviceStats].sort((a, b) => b.kwhToday - a.kwhToday)[0];
   }, [deviceStats]);
 
-  // Data Grafik Laju Pemakaian Real-Time (per menit, menjumlahkan seluruh perangkat aktif)
+  // Data Grafik Laju Pemakaian Real-Time Hari Ini (per menit, menjumlahkan seluruh perangkat aktif)
   const chartData = useMemo(() => {
-    if (readings.length === 0) return [];
+    if (todayReadings.length === 0) return [];
 
     const minuteBuckets = new Map<
       string,
@@ -278,10 +338,11 @@ export default function DashboardPage() {
       }
     >();
 
-    readings.forEach((r) => {
+    todayReadings.forEach((r) => {
       const dateObj = new Date(r.ts);
       const bucketKey = `${dateObj.getFullYear()}-${dateObj.getMonth()}-${dateObj.getDate()}-${dateObj.getHours()}-${dateObj.getMinutes()}`;
       const label = dateObj.toLocaleTimeString("id-ID", {
+        timeZone: "Asia/Jakarta",
         hour: "2-digit",
         minute: "2-digit",
       });
@@ -323,7 +384,7 @@ export default function DashboardPage() {
           watt: Math.round(totalWatt),
         };
       });
-  }, [readings, tarif, chartUnit]);
+  }, [todayReadings, tarif, chartUnit]);
 
   const openTroubleshootDrawer = (dev?: Device) => {
     const target = dev || offlineDevices[0] || null;
@@ -347,7 +408,7 @@ export default function DashboardPage() {
       .from("devices")
       .select("last_seen_at")
       .eq("id", targetId)
-      .single();
+      .maybeSingle();
 
     setRetrying(false);
     const stillOff =
@@ -456,14 +517,13 @@ export default function DashboardPage() {
               <div className="flex flex-col min-w-0">
                 <h2 className="font-bold text-sm sm:text-base md:text-lg text-[#92400E] leading-snug">
                   Perkiraan biaya alat terpantau bulan ini Rp{" "}
-                  {Math.round(estimasiBiayaBulan).toLocaleString("id-ID")} —
-                  melewati batas Rp{" "}
-                  {Math.round(ambangBiaya).toLocaleString("id-ID")}
+                  {estimasiBiayaBulan.toLocaleString("id-ID")} — melewati batas
+                  Rp {Math.round(ambangBiaya).toLocaleString("id-ID")}
                 </h2>
                 <p className="text-xs sm:text-sm text-[#A16207] mt-1 leading-relaxed">
                   {topConsumer && topConsumer.kwhToday > 0
                     ? `${topConsumer.nama} menjadi penyumbang pemakaian terbesar hari ini.`
-                    : "Pola pemakaian hari ini berpotensi melampaui batas target bulanan Anda."}
+                    : "Pola pemakaian bulan berjalan berpotensi melampaui batas target bulanan Anda."}
                 </p>
               </div>
             </div>
@@ -494,9 +554,8 @@ export default function DashboardPage() {
                 </h2>
                 <p className="text-xs sm:text-sm text-primary-container mt-0.5 leading-relaxed">
                   Perkiraan biaya akhir bulan Rp{" "}
-                  {Math.round(estimasiBiayaBulan).toLocaleString("id-ID")} (di
-                  bawah batas Rp{" "}
-                  {Math.round(ambangBiaya).toLocaleString("id-ID")}) — pola
+                  {estimasiBiayaBulan.toLocaleString("id-ID")} (di bawah batas
+                  Rp {Math.round(ambangBiaya).toLocaleString("id-ID")}) — pola
                   pemakaian normal.
                 </p>
               </div>
@@ -531,7 +590,7 @@ export default function DashboardPage() {
               <div className="flex items-center gap-2 mt-2 flex-wrap">
                 <span className="text-xs sm:text-sm text-on-surface-variant font-medium">
                   Total {totalKwhToday.toFixed(3).replace(".", ",")} kWh terukur
-                  • Daya aktif {Math.round(currentPowerTotal)} W
+                  - Daya aktif {Math.round(currentPowerTotal)} W
                 </span>
                 <span className="bg-surface-container-high text-on-surface text-xs px-2 py-0.5 rounded font-semibold shrink-0">
                   Terukur
@@ -575,7 +634,7 @@ export default function DashboardPage() {
                 </span>
               </div>
               <div className="font-extrabold text-[26px] sm:text-[32px] leading-tight sm:leading-[40px] text-on-surface mt-2 tracking-tight break-words">
-                Rp {Math.round(estimasiBiayaBulan).toLocaleString("id-ID")}
+                Rp {estimasiBiayaBulan.toLocaleString("id-ID")}
               </div>
               <div className="mt-2.5">
                 {isOverBudget ? (
@@ -620,7 +679,9 @@ export default function DashboardPage() {
                     history
                   </span>
                   <span className="text-xs leading-snug">
-                    Proyeksi 30 hari berdasarkan pemakaian hari ini
+                    Proyeksi 30 hari dari rata-rata bulan berjalan (Rp{" "}
+                    {biayaBulanIni.toLocaleString("id-ID")} / {wibDayOfMonth}{" "}
+                    hari)
                   </span>
                 </div>
               )}
@@ -634,7 +695,7 @@ export default function DashboardPage() {
                 <span className="text-sm font-semibold text-on-surface-variant">
                   Sisa Kuota Target Hemat
                 </span>
-                {isOverBudget ? (
+                {isQuotaExceeded ? (
                   <span className="bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A] text-xs px-2.5 py-0.5 rounded-full font-semibold shrink-0 whitespace-nowrap">
                     Melewati Batas
                   </span>
@@ -650,19 +711,21 @@ export default function DashboardPage() {
               </div>
 
               <div className="font-extrabold text-[26px] sm:text-[32px] leading-tight sm:leading-[40px] text-on-surface mt-2 tracking-tight">
-                {Math.round(kuotaPersenRaw)}% Terpakai
+                {kuotaPersenDisplay}% Terpakai
               </div>
 
               {/* Progress bar Deep Navy */}
               <div className="w-full bg-surface-container-high h-2.5 rounded-full mt-3.5 mb-2 overflow-hidden">
                 <div
                   className="bg-primary-container h-full rounded-full transition-all duration-300"
-                  style={{ width: `${kuotaPersen}%` }}
+                  style={{
+                    width: `${kuotaPersenRaw > 0 ? Math.max(2, kuotaPersen) : 0}%`,
+                  }}
                 />
               </div>
 
               <div className="text-xs sm:text-sm text-on-surface font-medium">
-                {proyeksiKwhBulan.toFixed(1).replace(".", ",")} dari batas{" "}
+                {formattedMonthKwh} dari batas{" "}
                 {batasKwhBulan.toFixed(1).replace(".", ",")} kWh
               </div>
             </div>
@@ -673,7 +736,7 @@ export default function DashboardPage() {
                   energy_savings_leaf
                 </span>
                 <span className="text-xs truncate">
-                  Tersisa {sisaKwh.toFixed(1).replace(".", ",")} kWh di siklus
+                  Tersisa {sisaKwh.toFixed(2).replace(".", ",")} kWh di siklus
                   ini
                 </span>
               </div>
