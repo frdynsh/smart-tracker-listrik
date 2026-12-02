@@ -56,6 +56,59 @@ const LOKASI_OPTIONS = [
 ];
 
 const OFFLINE_THRESHOLD_MS = 120_000;
+const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
+const POLL_INTERVAL_MS = 10_000;
+
+function getStartOfTodayWIB(nowMs = Date.now()): string {
+  const wibDate = new Date(nowMs + WIB_OFFSET_MS);
+  wibDate.setUTCHours(0, 0, 0, 0);
+  return new Date(wibDate.getTime() - WIB_OFFSET_MS).toISOString();
+}
+
+/**
+ * Menghitung total akumulasi kWh perangkat dari array readings (ascending).
+ * Selaras dengan Dashboard, Hemat, Cek, dan Bandingkan: aman terhadap reset counter PZEM-004T
+ * serta menggunakan integrasi daya aktif apabila counter e_wh statis/0.
+ */
+function calculateSafeEnergyKwh(devReads: ReadingRow[]): number {
+  if (devReads.length === 0) return 0;
+
+  if (devReads.length === 1) {
+    const watt = Math.max(0, Number(devReads[0].p) || 0);
+    return (watt * 15) / 3_600_000;
+  }
+
+  let totalWhFromCounter = 0;
+  let totalWhFromPower = 0;
+
+  for (let idx = 1; idx < devReads.length; idx++) {
+    const prev = devReads[idx - 1];
+    const curr = devReads[idx];
+
+    const prevWh = Number(prev.e_wh) || 0;
+    const currWh = Number(curr.e_wh) || 0;
+
+    if (currWh >= prevWh) {
+      totalWhFromCounter += currWh - prevWh;
+    } else {
+      totalWhFromCounter += currWh;
+    }
+
+    const dtHours = Math.max(
+      0,
+      (new Date(curr.ts).getTime() - new Date(prev.ts).getTime()) / 3_600_000,
+    );
+    const validHours = Math.min(dtHours, 15 / 60);
+    const avgWatt =
+      (Math.max(0, Number(prev.p) || 0) + Math.max(0, Number(curr.p) || 0)) / 2;
+    totalWhFromPower += avgWatt * validHours;
+  }
+
+  const effectiveWh =
+    totalWhFromCounter > 0 ? totalWhFromCounter : totalWhFromPower;
+
+  return effectiveWh / 1000;
+}
 
 function extractClaimCode(rawText: string): string {
   const trimmed = rawText.trim();
@@ -101,6 +154,10 @@ function PerangkatContent() {
   const searchParams = useSearchParams();
   const supabase = useMemo(() => createClient(), []);
 
+  // Guard autentikasi sebelum menampilkan halaman/wizard
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+
   // Mode layar: "list" (Daftar Perangkat) atau "wizard" (Pindai QR & Klaim Perangkat)
   const [viewMode, setViewMode] = useState<"list" | "wizard">("list");
 
@@ -108,6 +165,7 @@ function PerangkatContent() {
   const [todayReadings, setTodayReadings] = useState<ReadingRow[]>([]);
   const [tarif, setTarif] = useState<number>(1444.7);
   const [loading, setLoading] = useState<boolean>(true);
+  const [evalTimestamp, setEvalTimestamp] = useState<number>(() => Date.now());
 
   // State Edit Perangkat inline
   const [editingDevice, setEditingDevice] = useState<DeviceRow | null>(null);
@@ -167,6 +225,7 @@ function PerangkatContent() {
   } | null>(null);
   const testStartRef = useRef<number | null>(null);
   const autoClaimHandledRef = useRef<boolean>(false);
+  const fetchSeqRef = useRef<number>(0);
 
   const stopCamera = useCallback(() => {
     if (scanTimerRef.current) {
@@ -216,24 +275,43 @@ function PerangkatContent() {
     };
   }, []);
 
+  const redirectToLogin = useCallback(() => {
+    stopCamera();
+    const claimParam = searchParams.get("claim");
+    const targetPath = claimParam
+      ? `/perangkat?claim=${encodeURIComponent(claimParam)}`
+      : "/perangkat";
+    router.replace(`/masuk?next=${encodeURIComponent(targetPath)}`);
+  }, [router, searchParams, stopCamera]);
+
   const loadDevices = useCallback(async () => {
+    const currentSeq = ++fetchSeqRef.current;
+
     const {
       data: { user },
     } = await supabase.auth.getUser();
+
+    if (currentSeq !== fetchSeqRef.current) return;
+
     if (!user) {
+      setIsAuthenticated(false);
+      setAuthChecked(true);
       setLoading(false);
+      redirectToLogin();
       return;
     }
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
+    setIsAuthenticated(true);
+    setAuthChecked(true);
+
+    const startOfTodayIso = getStartOfTodayWIB();
 
     const [{ data: profile }, { data: devsData }] = await Promise.all([
       supabase
         .from("profiles")
         .select("tarif_per_kwh")
         .eq("id", user.id)
-        .single(),
+        .maybeSingle(),
       supabase
         .from("devices")
         .select(
@@ -242,6 +320,8 @@ function PerangkatContent() {
         .eq("user_id", user.id)
         .order("created_at", { ascending: true }),
     ]);
+
+    if (currentSeq !== fetchSeqRef.current) return;
 
     if (profile?.tarif_per_kwh) {
       setTarif(Number(profile.tarif_per_kwh));
@@ -258,20 +338,25 @@ function PerangkatContent() {
           "device_id",
           userDevs.map((d) => d.id),
         )
-        .gte("ts", startOfToday.toISOString())
-        .order("ts", { ascending: true })
-        .limit(3000);
+        .gte("ts", startOfTodayIso)
+        .order("ts", { ascending: false })
+        .limit(10000);
 
-      setTodayReadings((readsData as ReadingRow[]) || []);
+      if (currentSeq !== fetchSeqRef.current) return;
+
+      const chronologicalReads = ((readsData as ReadingRow[]) || []).reverse();
+      setTodayReadings(chronologicalReads);
     } else {
       setTodayReadings([]);
     }
+
+    setEvalTimestamp(Date.now());
     setLoading(false);
-  }, [supabase]);
+  }, [supabase, redirectToLogin]);
 
   useEffect(() => {
     loadDevices();
-    const interval = setInterval(loadDevices, 10000);
+    const interval = setInterval(loadDevices, POLL_INTERVAL_MS);
     return () => clearInterval(interval);
   }, [loadDevices]);
 
@@ -300,10 +385,7 @@ function PerangkatContent() {
 
       if (!user) {
         setVerifyingCode(false);
-        setClaimStatusMsg({
-          type: "error",
-          text: "Sesi login berakhir. Silakan masuk kembali.",
-        });
+        redirectToLogin();
         return;
       }
 
@@ -364,18 +446,19 @@ function PerangkatContent() {
         text: `Kode ${normalized} terverifikasi! Unit siap diklaim. Silakan lengkapi identitas perangkat pada Langkah 2.`,
       });
     },
-    [supabase],
+    [supabase, redirectToLogin],
   );
 
-  // Tangkap parameter ?claim=STL-1001 dari hasil scan kamera bawaan HP
+  // Tangkap parameter ?claim=STL-1001 HANYA setelah dipastikan user sudah login
   useEffect(() => {
+    if (!authChecked || !isAuthenticated) return;
     const claimParam = searchParams.get("claim");
     if (claimParam && !autoClaimHandledRef.current) {
       autoClaimHandledRef.current = true;
       setViewMode("wizard");
       verifyClaimCode(claimParam);
     }
-  }, [searchParams, verifyClaimCode]);
+  }, [authChecked, isAuthenticated, searchParams, verifyClaimCode]);
 
   // Buka kamera HP/Laptop untuk memindai QR Code universal dengan jsQR
   const handleStartCamera = async () => {
@@ -532,9 +615,8 @@ function PerangkatContent() {
       data: { user },
     } = await supabase.auth.getUser();
     if (!user) {
-      setErrorMsg("Sesi login tidak ditemukan. Silakan masuk kembali.");
       setSubmitting(false);
-      router.push("/masuk");
+      redirectToLogin();
       return;
     }
 
@@ -641,13 +723,13 @@ function PerangkatContent() {
     loadDevices();
   };
 
-  // Enrich setiap perangkat dengan telemetri terbaru hari ini
+  // Enrich setiap perangkat dengan telemetri terbaru hari ini (WIB)
   const enrichedDevices = useMemo(() => {
-    const now = Date.now();
     return devices.map((dev) => {
       const isOnline =
         !!dev.last_seen_at &&
-        now - new Date(dev.last_seen_at).getTime() <= OFFLINE_THRESHOLD_MS;
+        evalTimestamp - new Date(dev.last_seen_at).getTime() <=
+          OFFLINE_THRESHOLD_MS;
 
       const dReads = todayReadings.filter((r) => r.device_id === dev.id);
       const latest = dReads.length > 0 ? dReads[dReads.length - 1] : null;
@@ -664,16 +746,7 @@ function PerangkatContent() {
             ? Number((activeWatt / voltage).toFixed(2))
             : 0;
 
-      const todayKwh =
-        dReads.length > 1
-          ? Math.max(
-              0,
-              Number(dReads[dReads.length - 1].e_wh) - Number(dReads[0].e_wh),
-            ) / 1000
-          : dReads.length === 1
-            ? Math.max(0, Number(dReads[0].p) / 1000)
-            : 0;
-
+      const todayKwh = calculateSafeEnergyKwh(dReads);
       const estCostPerHourRp = Math.round((activeWatt / 1000) * tarif);
 
       return {
@@ -687,13 +760,27 @@ function PerangkatContent() {
         icon: getDeviceIcon(dev.nama, dev.jenis_beban),
       };
     });
-  }, [devices, todayReadings, tarif]);
+  }, [devices, todayReadings, tarif, evalTimestamp]);
 
   const totalActiveWatt = enrichedDevices.reduce(
     (sum, d) => sum + d.activeWatt,
     0,
   );
   const onlineCount = enrichedDevices.filter((d) => d.isOnline).length;
+
+  // Tahan tampilan sebelum redirect apabila sesi belum login
+  if (!authChecked || !isAuthenticated) {
+    return (
+      <div className="min-h-screen bg-surface flex flex-col items-center justify-center p-6 text-center gap-3">
+        <span className="material-symbols-outlined text-[32px] text-primary-container animate-spin">
+          sync
+        </span>
+        <p className="text-sm font-semibold text-on-surface">
+          Memeriksa sesi masuk...
+        </p>
+      </div>
+    );
+  }
 
   // Stepper aktif di mode wizard
   const currentStep =
@@ -934,7 +1021,7 @@ function PerangkatContent() {
                         </div>
                         <span className="text-xs sm:text-sm text-on-surface-variant">
                           Alat {index + 1} ({dev.jenis_beban || "Beban Terukur"}{" "}
-                          • Nominal {dev.daya_nominal_w || 50} W)
+                          - Nominal {dev.daya_nominal_w || 50} W)
                           {dev.lokasi ? ` Lokasi: ${dev.lokasi}` : ""}
                         </span>
                       </div>
@@ -996,7 +1083,7 @@ function PerangkatContent() {
                           {dev.todayKwh.toFixed(2).replace(".", ",")} kWh
                         </span>
                         <span className="text-[11px] text-on-surface-variant truncate">
-                          Siklus 24 jam
+                          Siklus Hari Ini (WIB)
                         </span>
                       </div>
                     </div>
@@ -1238,7 +1325,7 @@ function PerangkatContent() {
             </div>
           )}
 
-          {/* Stepper Tracker (Selaras dengan Stitch) */}
+          {/* Stepper Tracker */}
           <div className="w-full bg-surface-container-lowest border border-outline-variant/70 rounded-xl p-4 sm:p-5 shadow-2xs">
             <div className="relative flex flex-col md:flex-row items-start md:items-center justify-between gap-4 md:gap-0">
               <div className="hidden md:block absolute left-12 right-12 top-1/2 -translate-y-1/2 h-1 bg-surface-container-high z-0">
@@ -1353,7 +1440,6 @@ function PerangkatContent() {
 
                 {/* Camera Viewfinder Box */}
                 <div className="relative w-full rounded-xl bg-surface-container-low border border-outline-variant/60 p-5 sm:p-6 flex flex-col items-center justify-center text-center overflow-hidden min-h-[220px]">
-                  {/* Corner Guide Ticks */}
                   <div className="absolute top-3 left-3 w-6 h-6 border-t-2 border-l-2 border-primary-container rounded-tl z-10 pointer-events-none" />
                   <div className="absolute top-3 right-3 w-6 h-6 border-t-2 border-r-2 border-primary-container rounded-tr z-10 pointer-events-none" />
                   <div className="absolute bottom-3 left-3 w-6 h-6 border-b-2 border-l-2 border-primary-container rounded-bl z-10 pointer-events-none" />
@@ -1850,7 +1936,7 @@ function PerangkatContent() {
                           {firstPacket
                             ? `${firstPacket.i.toFixed(2).replace(".", ",")} A`
                             : "aktif"}{" "}
-                          • Paket telemetri berhasil masuk ke database.
+                          - Paket telemetri berhasil masuk ke database.
                         </p>
                       </div>
                     </div>
@@ -1959,7 +2045,8 @@ function PerangkatContent() {
                     Standar Modul Resmi
                   </span>
                   <p className="text-xs sm:text-sm text-on-surface-variant leading-relaxed">
-                    Kompatibel dengan ESP32 NodeMCU V1 dan sensor PZEM-004T v3.0.
+                    Kompatibel dengan ESP32 NodeMCU V1 dan sensor PZEM-004T
+                    v3.0.
                   </p>
                 </div>
               </div>
@@ -1975,9 +2062,14 @@ export default function PerangkatPage() {
   return (
     <Suspense
       fallback={
-        <AppShell>
-          <div className="h-64 rounded-xl bg-surface-container-lowest border border-outline-variant/60 animate-pulse" />
-        </AppShell>
+        <div className="min-h-screen bg-surface flex flex-col items-center justify-center p-6 text-center gap-3">
+          <span className="material-symbols-outlined text-[32px] text-primary-container animate-spin">
+            sync
+          </span>
+          <p className="text-sm font-semibold text-on-surface">
+            Memuat perangkat...
+          </p>
+        </div>
       }
     >
       <PerangkatContent />
